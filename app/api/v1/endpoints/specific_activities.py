@@ -269,13 +269,17 @@ def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn],
                 raise HTTPException(status_code=400, detail="La firma guardada no pertenece a esta actividad.")
             continue
         content, extension = _validate_activity_file(item)
+        from app.services.participant_signatures import validated_image
+        validated_image(content)
         file_id = str(uuid4())
         output = base / f"{file_id}{extension}"
         output.write_bytes(content)
         persist(output)
         created.append(output)
         label_lower = str(item.label or "").lower()
-        if "asesor" in label_lower:
+        if "colaborador" in label_lower:
+            purpose = "firma_colaborador_actividad"
+        elif "asesor" in label_lower:
             purpose = "firma_asesor_actividad"
         elif "corresponsable" in label_lower:
             purpose = "firma_corresponsable_actividad"
@@ -300,7 +304,7 @@ def _activity_signatures(project_id: str) -> list[dict[str, Any]]:
     return fetch_all(
         """SELECT workflow_file_id,persona_firmante_id,proposito,etiqueta,archivo_url,nombre_archivo,mime_type,fecha_subida
            FROM rsu_workflow_file
-           WHERE proyecto_id=%s AND proposito IN ('firma_responsable_actividad','firma_corresponsable_actividad','firma_asesor_actividad')
+           WHERE proyecto_id=%s AND proposito IN ('firma_responsable_actividad','firma_corresponsable_actividad','firma_asesor_actividad','firma_colaborador_actividad')
            ORDER BY fecha_subida DESC""",
         (project_id,),
     )
@@ -328,7 +332,7 @@ def _team(project_id: str) -> list[dict[str, Any]]:
                COALESCE((
                  SELECT wf.archivo_url FROM rsu_workflow_file wf
                  WHERE wf.proyecto_id=rp.proyecto_id AND wf.persona_firmante_id=p.persona_id
-                   AND wf.proposito IN ('firma_responsable_actividad','firma_corresponsable_actividad','firma_asesor_actividad')
+                   AND wf.proposito IN ('firma_responsable_actividad','firma_corresponsable_actividad','firma_asesor_actividad','firma_colaborador_actividad')
                  ORDER BY wf.fecha_subida DESC LIMIT 1
                ),ap.firma_url,'') AS firma_url
         FROM rol_proyecto rp
@@ -869,12 +873,14 @@ async def create_activity(data: ActivityCreateIn, user: AuthUser = Depends(get_c
     _assert_activity_write_access(user)
     leadership = _validate_team(user.persona_id, data.miembros)
     required_signers = {str(user.persona_id)} | {
-        str(item.persona_id) for item in data.miembros if item.rol in {"corresponsable", "docente_asesor"}
+        str(item.persona_id) for item in data.miembros
     }
     supplied_signers = {str(item.person_id or user.persona_id) for item in data.firmas}
+    if supplied_signers - required_signers or len(supplied_signers) != len(data.firmas):
+        raise HTTPException(400, "Las firmas deben corresponder a integrantes únicos del equipo.")
     missing_signers = required_signers - supplied_signers
     if missing_signers:
-        raise HTTPException(status_code=400, detail="Adjunta la firma del responsable y de cada corresponsable o docente asesor seleccionado.")
+        raise HTTPException(status_code=400, detail="Adjunta la firma del responsable y de todos los integrantes seleccionados.")
     call_id = ensure_annual_specific_activity_call(date.today().year)
     call = fetch_one("SELECT * FROM convocatoria WHERE convocatoria_id=%s", (call_id,))
     if not call or not (call["fecha_inicio"] <= date.today() <= call["fecha_limite_presentacion"]):
@@ -982,12 +988,14 @@ async def correct_plan(project_id: str, data: ActivityCreateIn, user: AuthUser =
         raise HTTPException(status_code=400, detail="Venció el plazo de tres días hábiles; la actividad se considera no presentada.")
     leadership = _validate_team(user.persona_id, data.miembros)
     required_signers = {str(user.persona_id)} | {
-        str(item.persona_id) for item in data.miembros if item.rol in {"corresponsable", "docente_asesor"}
+        str(item.persona_id) for item in data.miembros
     }
     existing_signers = {str(item.get("persona_firmante_id") or "") for item in _activity_signatures(project_id)}
     supplied_signers = {str(item.person_id or user.persona_id) for item in data.firmas}
+    if supplied_signers - required_signers or len(supplied_signers) != len(data.firmas):
+        raise HTTPException(400, "Las firmas deben corresponder a integrantes únicos del equipo.")
     if required_signers - (existing_signers | supplied_signers):
-        raise HTTPException(status_code=400, detail="Adjunta la firma del responsable y de cada corresponsable o docente asesor seleccionado.")
+        raise HTTPException(status_code=400, detail="Adjunta la firma del responsable y de todos los integrantes seleccionados.")
     revision = int(activity.get("revision_inicial") or 1) + 1
     annex1 = {"domicilio": user.domicilio or data.domicilio or "", "condicion": user.condicion or data.condicion or leadership.title()}
     annex8 = {key: getattr(data, key) for key in ("lugar_entorno", "resumen", "problematica", "objetivo", "metodologia", "impacto_social", "medio_difusion", "financiamiento")}

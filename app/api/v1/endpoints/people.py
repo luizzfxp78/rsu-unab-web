@@ -118,6 +118,13 @@ def listar_personas(
     )
 
 
+@router.get("/{persona_id}/firma-participacion")
+def firma_participacion(persona_id: str, user: AuthUser = Depends(get_current_user)):
+    from app.services.participant_signatures import reusable_signature
+    from fastapi.responses import JSONResponse
+    return JSONResponse(reusable_signature(persona_id, user), headers={"Cache-Control": "no-store"})
+
+
 @router.get("/{persona_id}")
 def obtener_persona(persona_id: str, user: AuthUser = Depends(get_current_user)):
     if persona_id != user.persona_id and user.rol_sistema not in {"administrador_rsu", "director_rsu"}:

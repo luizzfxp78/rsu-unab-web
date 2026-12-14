@@ -1326,6 +1326,10 @@ def list_lifecycle_projects(user: AuthUser = Depends(get_current_user)):
 @router.post("/proyectos")
 @worker_endpoint
 async def create_lifecycle_project(data: Annex12In, user: AuthUser = Depends(get_current_user)):
+    if not data.fecha_inicio:
+        raise HTTPException(400, "Indique la fecha de inicio del proyecto.")
+    from datetime import timedelta
+    data.fecha_fin = data.fecha_inicio + timedelta(weeks=16)
     _validate_initial_team(user, data.miembros)
     _validate_initial_signatures(user, data)
     profile_address, profile_condition = _applicant_profile_values(user)

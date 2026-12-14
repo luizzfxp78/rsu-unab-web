@@ -45,6 +45,7 @@ _INITIAL_SUBMISSION_LOCK = threading.RLock()
 
 class VolunteerMemberIn(BaseModel):
     persona_id: str
+    firma: EncodedFileIn | None = None
 
 
 class VolunteerCreateIn(BaseModel):
@@ -600,6 +601,32 @@ def _save_encoded_file(project_id: str, item: EncodedFileIn, person_id: str, pur
     return str(path)
 
 
+def _store_plan_signatures(cur, project_id, data, uploader):
+    from app.services.participant_signatures import validated_image
+    # New UI submits signatures; existing API clients may still complete Annex 12 later.
+    entries = [(m.persona_id, m.firma, 'firma_colaborador_voluntariado') for m in data.colaboradores]
+    entries.append((uploader, data.firma_responsable, 'firma_responsable'))
+    for person_id, item, purpose in entries:
+        if not item:
+            continue
+        if item.person_id and item.person_id != person_id:
+            raise HTTPException(400, 'La firma no corresponde al integrante seleccionado.')
+        try:
+            content = base64.b64decode(str(item.data_base64 or ''), validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(400, 'La firma no es válida.') from exc
+        ext, mime = validated_image(content)
+        path = _root() / project_id / 'firmas' / (uuid4().hex + '.' + ext)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        persist(path)
+        cur.execute("""INSERT INTO rsu_workflow_file
+            (workflow_file_id,proyecto_id,anexo_numero,proposito,etiqueta,persona_firmante_id,
+             archivo_url,nombre_archivo,mime_type,subido_por)
+            VALUES (UUID(),%s,NULL,%s,%s,%s,%s,%s,%s,%s)""",
+            (project_id,purpose,item.label,person_id,str(path),item.filename,mime,uploader))
+
+
 def _store_responsible_signature(project_id: str, item: EncodedFileIn | None, person_id: str) -> str | None:
     if not item:
         return _signature_path(project_id, person_id)
@@ -1007,14 +1034,13 @@ async def create_volunteer(data: VolunteerCreateIn, user: AuthUser = Depends(get
                 )
             _insert_submission(cur, project_id, 1, user.persona_id, annex1, 1)
             _insert_submission(cur, project_id, 11, user.persona_id, annex11, 1)
+            _store_plan_signatures(cur, project_id, data, user.persona_id)
             conn.commit()
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             cur.close()
-    if data.firma_responsable:
-        signature_path = _store_responsible_signature(project_id, data.firma_responsable, user.persona_id)
     collaborator_users = []
     for person_id in collaborator_ids:
         account = fetch_one("SELECT usuario_id FROM usuario WHERE persona_id=%s AND activo=1 LIMIT 1", (person_id,))
@@ -1084,6 +1110,7 @@ async def update_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: 
             )
             _insert_submission(cur, project_id, 1, user.persona_id, annex1, revision)
             _insert_submission(cur, project_id, 11, user.persona_id, annex11, revision)
+            _store_plan_signatures(cur, project_id, data, user.persona_id)
             cur.execute(
                 """UPDATE rsu_volunteer_workflow SET estado_flujo='voluntariado_pendiente_fichas',etapa_actual='preparacion',
                    revision_inicial=%s,fecha_limite_subsanacion=NULL WHERE proyecto_id=%s""",
@@ -1096,8 +1123,6 @@ async def update_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: 
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             cur.close()
-    if data.firma_responsable:
-        _store_responsible_signature(project_id, data.firma_responsable, user.persona_id)
     _regenerate_bundle(project_id)
     added_ids = sorted(new_ids - current_ids)
     added_users: list[str] = []
