@@ -927,7 +927,8 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
         LEFT JOIN persona rv ON rv.persona_id=rvp.persona_id AND rvrole.rol_id IS NOT NULL
         LEFT JOIN rsu_volunteer_registration vr ON vr.proyecto_id=p.proyecto_id AND vr.persona_id=rv.persona_id AND vr.es_actual=1
         WHERE {scope}
-        GROUP BY p.proyecto_id,p.titulo,p.fecha_inicio,p.fecha_fin,la.codigo,la.nombre,pa.nombre,w.estado_flujo,w.etapa_actual,w.modalidad,w.fecha_limite_subsanacion,pr.nombres,pr.apellidos,rf.facultad,rr.persona_id
+        GROUP BY p.proyecto_id,p.titulo,p.fecha_inicio,p.fecha_fin,la.codigo,la.nombre,pa.nombre,w.estado_flujo,w.etapa_actual,w.modalidad,w.fecha_limite_subsanacion,pr.nombres,pr.apellidos,rf.facultad,rr.persona_id,
+                 w.actualizado_en,p.fecha_creacion
         ORDER BY w.actualizado_en DESC,p.fecha_creacion DESC
         """,
         tuple(params),
