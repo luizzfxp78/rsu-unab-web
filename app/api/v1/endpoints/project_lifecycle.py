@@ -1,4 +1,7 @@
 from __future__ import annotations
+from app.services.worker import worker_endpoint
+
+from app.services.object_storage import persist, restore
 
 import base64
 import binascii
@@ -840,8 +843,7 @@ def _path_for_database(path: Path) -> str:
 
 
 def _resolve_database_path(value: Any) -> Path:
-    path = Path(str(value or ""))
-    return path if path.is_absolute() else (_workflow_storage_root() / path)
+    return restore(value)
 
 
 def _store_file(project_id: str, annex_number: int | None, purpose: str, item: EncodedFileIn, uploader: str) -> str:
@@ -859,6 +861,7 @@ def _store_file(project_id: str, annex_number: int | None, purpose: str, item: E
     base.mkdir(parents=True, exist_ok=True)
     output = base / f"{file_id}{extension}"
     output.write_bytes(content)
+    persist(output)
     with get_connection() as conn:
         cur = conn.cursor()
         try:
@@ -1321,6 +1324,7 @@ def list_lifecycle_projects(user: AuthUser = Depends(get_current_user)):
 
 
 @router.post("/proyectos")
+@worker_endpoint
 async def create_lifecycle_project(data: Annex12In, user: AuthUser = Depends(get_current_user)):
     _validate_initial_team(user, data.miembros)
     _validate_initial_signatures(user, data)
@@ -1509,6 +1513,7 @@ async def create_lifecycle_project(data: Annex12In, user: AuthUser = Depends(get
 
 
 @router.put("/proyectos/{project_id}/anexos-1-2")
+@worker_endpoint
 async def correct_annexes_1_2(project_id: str, data: Annex12In, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user, responsible_only=True)
     ensure_registered(data, {key: project.get(key) for key in ("titulo", "linea_accion_id", "convocatoria_id", "lugar_ejecucion", "fecha_inicio", "fecha_fin")})
@@ -1652,6 +1657,7 @@ def project_workflow_detail(project_id: str, user: AuthUser = Depends(get_curren
 
 
 @router.post("/proyectos/{project_id}/anexo-3")
+@worker_endpoint
 async def submit_annex3(project_id: str, data: Annex3In, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user, responsible_only=True)
     ensure_registered(data, {key: project.get(key) for key in ("titulo", "linea_accion_id")})
@@ -1732,6 +1738,7 @@ async def submit_annex3(project_id: str, data: Annex3In, user: AuthUser = Depend
 
 
 @router.post("/proyectos/{project_id}/anexo-4/evaluar")
+@worker_endpoint
 async def evaluate_annex4(project_id: str, data: AnnexEvaluationIn, reviewer: AuthUser = Depends(require_project_reviewer)):
     project = _assert_access(project_id, reviewer)
     if str(project.get("etapa_actual")) != "evaluacion_inicial":
@@ -1886,6 +1893,7 @@ async def evaluate_annex4(project_id: str, data: AnnexEvaluationIn, reviewer: Au
 
 
 @router.post("/proyectos/{project_id}/acta-resolutiva")
+@worker_endpoint
 async def register_resolution(project_id: str, data: ResolutionActIn, admin: AuthUser = Depends(require_admin)):
     project = _assert_access(project_id, admin, admin_only=True)
     if str(project.get("etapa_actual")) != "pendiente_acta":
@@ -1988,6 +1996,7 @@ def download_certificate_memorandum(
 
 
 @router.post("/proyectos/{project_id}/iniciar-ejecucion")
+@worker_endpoint
 async def start_execution(project_id: str, data: StartExecutionIn, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user, responsible_only=True)
     if not fetch_one("SELECT 1 FROM rsu_project_memorandum WHERE proyecto_id=%s", (project_id,)):
@@ -2054,6 +2063,7 @@ def _validate_incident_members(cur, project_id: str, tipo: str, affected: str | 
 
 
 @router.post("/proyectos/{project_id}/incidencias")
+@worker_endpoint
 async def report_incident(project_id: str, data: IncidentIn, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user, responsible_only=True)
     if str(project.get("estado_flujo")) not in {"en_ejecucion", "monitoreo", "cierre"}:
@@ -2146,6 +2156,7 @@ def review_incident(project_id: str, incident_id: str, data: IncidentReviewIn, a
 
 
 @router.post("/proyectos/{project_id}/habilitar-anexo-5")
+@worker_endpoint
 async def enable_annex5_now(
     project_id: str,
     data: WorkflowNoteIn,
@@ -2206,6 +2217,7 @@ async def enable_annex5_now(
 
 
 @router.post("/proyectos/{project_id}/habilitar-anexo-6")
+@worker_endpoint
 async def enable_annex6_now(
     project_id: str,
     data: WorkflowNoteIn,
@@ -2266,6 +2278,7 @@ async def enable_annex6_now(
 
 
 @router.post("/proyectos/{project_id}/anexo-5")
+@worker_endpoint
 async def submit_annex5(project_id: str, data: Annex5In, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user, responsible_only=True)
     due = project.get("fecha_semana_9")
@@ -2313,6 +2326,7 @@ async def submit_annex5(project_id: str, data: Annex5In, user: AuthUser = Depend
 
 
 @router.post("/proyectos/{project_id}/anexo-6")
+@worker_endpoint
 async def submit_annex6(project_id: str, data: Annex6In, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user, responsible_only=True)
     state = str(project.get("estado_flujo"))
@@ -2415,6 +2429,7 @@ async def submit_annex6(project_id: str, data: Annex6In, user: AuthUser = Depend
 
 
 @router.post("/proyectos/{project_id}/anexo-7/evaluar")
+@worker_endpoint
 async def evaluate_annex7(
     project_id: str,
     data: AnnexEvaluationIn,
@@ -2618,6 +2633,7 @@ async def evaluate_annex7(
 
 
 @router.post("/proyectos/{project_id}/certificar")
+@worker_endpoint
 async def issue_certificates(
     project_id: str,
     data: CertificateIssueIn,
@@ -2977,7 +2993,7 @@ def download_complete_expedient(project_id: str, user: AuthUser = Depends(get_cu
             archive.write(output, arcname=f"{safe_title}-anexo-{annex_number}.pdf")
         memorandum = project.get("memorandum") or {}
         if memorandum:
-            memo_pdf = Path(str(memorandum.get("archivo_pdf_url") or ""))
+            memo_pdf = restore(memorandum.get("archivo_pdf_url"))
             if not memo_pdf.exists():
                 raise HTTPException(
                     status_code=500,
@@ -3019,6 +3035,7 @@ def download_complete_expedient(project_id: str, user: AuthUser = Depends(get_cu
             f"CERTIFICADOS INDIVIDUALES: {len(certificates)}\n"
         )
         archive.writestr("INDICE_EXPEDIENTE.txt", manifest.encode("utf-8"))
+    persist(zip_path)
     return FileResponse(zip_path, filename=f"{safe_title}-documentacion.zip", media_type="application/zip")
 
 

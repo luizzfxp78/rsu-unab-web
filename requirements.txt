@@ -1,6 +1,6 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
-mysql-connector-python>=9.0.0
+mysql-connector-python>=9.2.0,<10
 bcrypt>=4.1.0
 PyJWT>=2.8.0
 python-multipart>=0.0.9
@@ -12,3 +12,5 @@ Pillow>=10.4.0
 docx2pdf>=0.1.8; platform_system == "Windows"
 pypdf>=5.0.0
 pywin32>=306; platform_system == "Windows"
+
+boto3>=1.36,<2

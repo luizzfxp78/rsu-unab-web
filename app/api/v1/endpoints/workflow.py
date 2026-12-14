@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.services.worker import worker_endpoint
 
 import json
 from datetime import date
@@ -431,6 +432,7 @@ def active_calls(tipo: str | None = None, _: AuthUser = Depends(get_current_user
 
 
 @router.post("/convocatorias")
+@worker_endpoint
 async def create_call(data: ConvocatoriaIn, admin: AuthUser = Depends(require_admin)):
     call_id = str(uuid4())
     closed_state = _state_id("convocatoria", "cerrada")
@@ -529,6 +531,7 @@ def update_call(call_id: str, data: ConvocatoriaIn, _: AuthUser = Depends(requir
 
 
 @router.post("/convocatorias/{call_id}/activar")
+@worker_endpoint
 async def activate_call(call_id: str, admin: AuthUser = Depends(require_admin)):
     row = fetch_one(
         """
@@ -588,6 +591,7 @@ async def activate_call(call_id: str, admin: AuthUser = Depends(require_admin)):
 
 
 @router.post("/convocatorias/{call_id}/cerrar")
+@worker_endpoint
 async def close_call(call_id: str, _: AuthUser = Depends(require_admin)):
     closed_state = _state_id("convocatoria", "cerrada")
     with get_connection() as conn:
@@ -652,6 +656,7 @@ def people_for_selection(q: str | None = None, user: AuthUser = Depends(get_curr
 
 
 @router.post("/proyectos")
+@worker_endpoint
 async def submit_project(data: ProyectoFormularioIn, user: AuthUser = Depends(get_current_user)):
     raise HTTPException(
         status_code=409,
@@ -854,6 +859,7 @@ def project_detail(project_id: str, user: AuthUser = Depends(get_current_user)):
 
 
 @router.put("/proyectos/{project_id}/corregir")
+@worker_endpoint
 async def correct_project(project_id: str, data: ProyectoFormularioIn, user: AuthUser = Depends(get_current_user)):
     if fetch_one("SELECT 1 FROM rsu_project_workflow WHERE proyecto_id=%s", (project_id,)):
         raise HTTPException(status_code=409, detail="La subsanación debe realizarse desde el expediente del ciclo RSU.")
@@ -943,6 +949,7 @@ async def correct_project(project_id: str, data: ProyectoFormularioIn, user: Aut
 
 
 @router.post("/proyectos/{project_id}/evaluar")
+@worker_endpoint
 async def evaluate_project(project_id: str, data: EvaluacionProyectoIn, admin: AuthUser = Depends(require_admin)):
     if fetch_one("SELECT 1 FROM rsu_project_workflow WHERE proyecto_id=%s", (project_id,)):
         raise HTTPException(status_code=409, detail="La evaluación debe registrarse mediante el Anexo 4 o Anexo 7 del expediente.")

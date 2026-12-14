@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 from pathlib import Path
 import os
 import shutil
@@ -85,7 +87,7 @@ def _prepare_official_certificate_docx(docx_path: Path, data: dict[str, Any]) ->
     signature_paragraph = paragraphs[9]
     _clear_paragraph(signature_paragraph)
     signature_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    signature_path = Path(str(data.get("firma_director_path") or ""))
+    signature_path = restore(data.get("firma_director_path"))
     if signature_path.exists() and signature_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
         signature_paragraph.add_run().add_picture(str(signature_path), width=Cm(4.0))
         signature_paragraph.add_run("\n")
@@ -240,14 +242,14 @@ def generate_certificate_pdfs_batch(
             if output.exists() and output.stat().st_size > 0:
                 generated.append(output)
 
-    return generated
+    return [persist(path) for path in generated]
 
 
 
 def _signature_block(path: str | Path | None, center_style: ParagraphStyle) -> Table:
     flowables: list[Any] = []
     if path:
-        signature_path = Path(path)
+        signature_path = restore(path)
         if signature_path.exists() and signature_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
             image = Image(str(signature_path))
             image._restrictSize(5.0 * cm, 1.9 * cm)
@@ -349,5 +351,5 @@ def generate_certificate_pdf(output: Path, data: dict[str, Any]) -> Path:
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     if _generate_official_certificate_pdf(output, data):
-        return output
-    return _generate_fallback_certificate_pdf(output, data)
+        return persist(output)
+    return persist(_generate_fallback_certificate_pdf(output, data))

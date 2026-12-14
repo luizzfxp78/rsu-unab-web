@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 from pathlib import Path
 from typing import Any
 
@@ -199,4 +201,4 @@ def generate_annexes_pdf(output_path: Path, data: dict[str, Any]) -> Path:
     story.append(Table(signatures, colWidths=[8.7 * cm, 8.7 * cm]))
 
     doc.build(story)
-    return output_path
+    return persist(output_path)

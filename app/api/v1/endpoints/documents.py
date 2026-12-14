@@ -1,3 +1,5 @@
+from starlette.concurrency import run_in_threadpool
+from app.services.object_storage import persist, restore
 from pathlib import Path
 from uuid import uuid4
 
@@ -54,6 +56,7 @@ async def subir_documento(
 
     content = await file.read()
     stored_path.write_bytes(content)
+    await run_in_threadpool(persist, stored_path)
 
     execute(
         """
@@ -88,7 +91,7 @@ def descargar_documento(documento_id: str, _: AuthUser = Depends(get_current_use
     row = fetch_one("SELECT archivo_url, nombre_archivo FROM documento WHERE documento_id = %s", (documento_id,))
     if row is None:
         raise HTTPException(status_code=404, detail="Documento no encontrado.")
-    path = Path(row["archivo_url"])
+    path = restore(row["archivo_url"])
     if not path.exists():
         raise HTTPException(status_code=404, detail="El archivo físico no existe en el servidor.")
     return FileResponse(path, filename=row.get("nombre_archivo") or path.name)

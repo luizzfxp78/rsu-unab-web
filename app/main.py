@@ -20,13 +20,15 @@ from app.db.governance_schema import ensure_governance_schema
 from app.services.notification_jobs import notification_reminder_loop
 from app.services.audit_service import record_audit_event
 from app.services.password_security_audit import audit_stored_password_hashes
+from app.services.worker import bind_worker
+from app.services.websocket_manager import ws_manager
 
 settings = get_settings()
 _notification_task: asyncio.Task | None = None
 
 app = FastAPI(
     title=settings.app_name,
-    version="12.0.0",
+    version="12.2.0",
     docs_url=None if settings.app_env.lower() == "production" else "/docs",
     redoc_url=None if settings.app_env.lower() == "production" else "/redoc",
     description="Servidor REST + WebSocket para la intranet web RSU UNAB.",
@@ -99,13 +101,18 @@ app.mount("/assets", StaticFiles(directory=str(WEB / "assets")), name="web-asset
 async def initialize_workflow_schema() -> None:
     # Extiende de manera compatible la base original con el detalle editable de anexos y evaluaciones.
     global _notification_task
-    ensure_workflow_schema()
-    ensure_project_lifecycle_schema()
-    ensure_notification_schema()
-    ensure_specific_activity_schema()
-    ensure_volunteer_schema()
-    ensure_governance_schema()
-    audit_stored_password_hashes()
+    bind_worker()
+    ws_manager.bind_loop()
+    def initialize():
+        if settings.schema_init_on_start:
+            ensure_workflow_schema()
+            ensure_project_lifecycle_schema()
+            ensure_notification_schema()
+            ensure_specific_activity_schema()
+            ensure_volunteer_schema()
+            ensure_governance_schema()
+        audit_stored_password_hashes()
+    await run_in_threadpool(initialize)
     _notification_task = asyncio.create_task(notification_reminder_loop())
 
 
@@ -119,6 +126,12 @@ async def stop_notification_jobs() -> None:
         except asyncio.CancelledError:
             pass
         _notification_task = None
+
+
+@app.get(settings.api_prefix + "/live", include_in_schema=False)
+async def liveness():
+    # No DB, R2 or file I/O. Only verifies the ASGI process can respond.
+    return {"status": "ok"}
 
 
 @app.get("/", include_in_schema=False)

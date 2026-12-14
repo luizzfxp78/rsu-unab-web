@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 import hashlib
 from datetime import date, datetime
 from pathlib import Path
@@ -102,7 +104,7 @@ def _grid(rows: list[list[Any]], widths: list[float], *, header_rows: int = 0) -
 def _image(path: str | Path | None, max_width: float, max_height: float) -> Any:
     if not path:
         return ""
-    source = Path(str(path))
+    source = restore(path)
     if not source.exists() or source.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
         return ""
     image = Image(str(source))
@@ -168,7 +170,7 @@ def generate_annex1_pdf(
         _signature_table(st, signature_path, responsible.get("nombre_completo") or "Responsable", "Responsable del voluntariado"),
     ])
     _doc(output).build(story)
-    return output
+    return persist(output)
 
 
 def generate_annex11_pdf(
@@ -230,7 +232,7 @@ def generate_annex11_pdf(
         _signature_table(st, signature_path, responsible.get("nombre_completo") or "Responsable", "Responsable del voluntariado"),
     ])
     _doc(output).build(story)
-    return output
+    return persist(output)
 
 
 def generate_annex12_pdf(
@@ -313,7 +315,7 @@ def generate_annex12_pdf(
         _signature_table(st, responsible_signature_path, responsible.get("nombre_completo") or "Responsable", "Responsable del voluntariado"),
     ])
     _doc(output).build(story)
-    return output
+    return persist(output)
 
 
 def merge_annex12_pdfs(output: Path, pdfs: Iterable[Path]) -> tuple[Path, int, str]:
@@ -328,7 +330,7 @@ def merge_annex12_pdfs(output: Path, pdfs: Iterable[Path]) -> tuple[Path, int, s
     with output.open("wb") as stream:
         writer.write(stream)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
-    return output, pages, digest
+    return persist(output), pages, digest
 
 
 def generate_annex13_pdf(
@@ -393,7 +395,7 @@ def generate_annex13_pdf(
         if image:
             story.extend([PageBreak(), Paragraph(f"EVIDENCIA: {label}", st["subtitle"]), image])
     _doc(output).build(story)
-    return output
+    return persist(output)
 
 
 def generate_volunteer_memorandum_pdf(
@@ -431,4 +433,4 @@ def generate_volunteer_memorandum_pdf(
         _signature_table(st, (director or {}).get("firma_url"), (director or {}).get("nombre_completo") or "Dirección de Responsabilidad Social", (director or {}).get("cargo") or "Director(a) de Responsabilidad Social"),
     ]
     _doc(output).build(story)
-    return output
+    return persist(output)

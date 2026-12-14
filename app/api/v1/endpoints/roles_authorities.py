@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 import base64
 from io import BytesIO
 from PIL import Image
@@ -476,6 +478,7 @@ def _save_signature(persona_id: str, encoded: str | None, filename: str | None) 
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{uuid4().hex}{suffix}"
     path.write_bytes(content)
+    persist(path)
     return str(path)
 
 
@@ -649,7 +652,7 @@ def descargar_firma(persona_id: str, _: AuthUser = Depends(require_admin)):
     row = fetch_one("SELECT firma_url FROM rsu_authority_profile WHERE persona_id=%s", (persona_id,))
     if not row or not _clean(row.get("firma_url")):
         raise HTTPException(status_code=404, detail="La autoridad no tiene una firma registrada.")
-    path = Path(str(row["firma_url"]))
+    path = restore(row["firma_url"])
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="El archivo de firma no está disponible en el servidor.")
     return FileResponse(path, filename=path.name)

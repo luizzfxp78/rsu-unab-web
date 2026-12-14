@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
@@ -104,7 +106,7 @@ def _signature_path(member: dict[str, Any]) -> Path | None:
     raw = str(member.get("firma_url") or member.get("firma_path") or "").strip()
     if not raw:
         return None
-    path = Path(raw)
+    path = restore(raw)
     if path.exists() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
         return path
     return None
@@ -221,7 +223,7 @@ def _fill_plan_table(document: Document, activity: dict[str, Any], *, final: boo
         _set_cell(target, content.get(key), size=8.1)
         if final and key == "evidencias":
             for evidence in activity.get("evidencias") or []:
-                path = Path(str(evidence.get("archivo_url") or evidence.get("path") or ""))
+                path = restore(evidence.get("archivo_url") or evidence.get("path"))
                 if path.exists() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
                     p = target.add_paragraph()
                     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -340,4 +342,4 @@ def generate_activity_pdf(number: int, output: Path, activity: dict[str, Any]) -
         converted, detail = _convert_document_to_pdf(docx_path, output)
         if not converted or not output.exists() or output.stat().st_size <= 0:
             raise RuntimeError(detail or f"No se pudo convertir el Anexo {number} a PDF")
-    return output
+    return persist(output)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 import base64
 from pathlib import Path
 from typing import Any, Literal
@@ -424,6 +426,7 @@ def _save_authority_signature(persona_id: str, encoded: str | None, filename: st
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{persona_id}{suffix}"
     path.write_bytes(content)
+    persist(path)
     return str(path)
 
 

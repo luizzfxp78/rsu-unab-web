@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 """Generación de anexos usando los DOCX oficiales como plantillas.
 
 El servicio conserva el formato, tablas, encabezados y textos de los anexos
@@ -295,7 +297,7 @@ def _signature_files(project: dict[str, Any], annex_number: int) -> list[dict[st
             number = int(item.get("anexo_numero") or 0)
         except (TypeError, ValueError):
             continue
-        path = Path(str(item.get("archivo_url") or ""))
+        path = restore(item.get("archivo_url"))
         if number != annex_number or not path.exists():
             continue
         if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
@@ -349,7 +351,7 @@ def _select_signature(
 
 def _prepare_signature_image(path: str | Path, temp_dir: Path, key: str) -> Path | None:
     try:
-        image = Image.open(path)
+        image = Image.open(restore(path))
         image = ImageOps.exif_transpose(image).convert("RGBA")
         background = Image.new("RGBA", image.size, (255, 255, 255, 255))
         difference = ImageChops.difference(image, background).convert("L")
@@ -1172,7 +1174,7 @@ def _append_annex5_evidence_pages(pdf_path: Path, project: dict[str, Any]) -> No
             continue
         if number != 5 or "evidencia" not in str(item.get("proposito") or "").lower():
             continue
-        path = Path(str(item.get("archivo_url") or ""))
+        path = restore(item.get("archivo_url"))
         if path.exists() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".pdf"}:
             records.append(dict(item))
     if not records:
@@ -1188,7 +1190,7 @@ def _append_annex5_evidence_pages(pdf_path: Path, project: dict[str, Any]) -> No
         for page in PdfReader(str(pdf_path)).pages:
             writer.add_page(page)
         for index, item in enumerate(records, start=1):
-            source = Path(str(item.get("archivo_url") or ""))
+            source = restore(item.get("archivo_url"))
             if source.suffix.lower() == ".pdf":
                 for page in PdfReader(str(source)).pages:
                     writer.add_page(page)
@@ -1606,7 +1608,10 @@ def _run_libreoffice_conversion(
             )
 
 
-def _convert_many_with_libreoffice(
+_LIBREOFFICE_GATE = threading.Lock()
+
+
+def _convert_many_with_libreoffice_unlocked(
     docx_paths: list[Path],
     output_dir: Path,
     *,
@@ -1624,6 +1629,11 @@ def _convert_many_with_libreoffice(
         details.append(f"Intento {attempt}: {detail}")
         time.sleep(0.4 * attempt)
     return False, " | ".join(details)
+
+
+def _convert_many_with_libreoffice(*args, **kwargs):
+    with _LIBREOFFICE_GATE:
+        return _convert_many_with_libreoffice_unlocked(*args, **kwargs)
 
 
 def _convert_with_libreoffice(docx_path: Path, output_path: Path) -> tuple[bool, str]:

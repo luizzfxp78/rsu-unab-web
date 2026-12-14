@@ -1,4 +1,7 @@
 from __future__ import annotations
+from app.services.worker import worker_endpoint
+
+from app.services.object_storage import persist, restore
 
 import base64
 import binascii
@@ -586,6 +589,7 @@ def _save_encoded_file(project_id: str, item: EncodedFileIn, person_id: str, pur
     path = _root() / project_id / folder / f"{uuid4().hex}{extension}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
+    persist(path)
     execute(
         """INSERT INTO rsu_workflow_file
            (workflow_file_id,proyecto_id,anexo_numero,proposito,etiqueta,persona_firmante_id,
@@ -676,7 +680,9 @@ def _regenerate_bundle(project_id: str) -> dict[str, Any] | None:
     bundle_row = fetch_one("SELECT COALESCE(MAX(revision),0)+1 AS revision FROM rsu_volunteer_annex12_bundle WHERE proyecto_id=%s", (project_id,))
     revision = int((bundle_row or {}).get("revision") or 1)
     output = _root() / project_id / "anexo12" / f"anexo_12_consolidado_r{revision}.pdf"
-    pdfs = [Path(str(item["pdf_url"])) for item in registrations if item.get("pdf_url") and Path(str(item["pdf_url"])).exists()]
+    pdfs = [restore(item.get("pdf_url")) for item in registrations]
+    if any(not path.is_file() for path in pdfs):
+        raise HTTPException(status_code=409, detail="Falta una ficha PDF; vuelva a adjuntarla antes de consolidar.")
     merged, pages, digest = merge_annex12_pdfs(output, pdfs)
     manifest = {
         "revision": revision,
@@ -937,6 +943,7 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
 
 
 @router.post("")
+@worker_endpoint
 async def create_volunteer(data: VolunteerCreateIn, user: AuthUser = Depends(get_current_user)):
     if str(user.rol_sistema or "").lower() == "vicepresidente_academico":
         raise HTTPException(status_code=403, detail="La Vicepresidencia Académica no registra voluntariados.")
@@ -1029,6 +1036,7 @@ def volunteer_detail(project_id: str, user: AuthUser = Depends(get_current_user)
 
 
 @router.put("/{project_id}/plan")
+@worker_endpoint
 async def update_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: AuthUser = Depends(get_current_user)):
     project = _assert_owner(project_id, user)
     plan = (_current_submission(project_id, 11) or {}).get("contenido") or {}
@@ -1117,6 +1125,7 @@ async def update_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: 
 
 
 @router.put("/{project_id}/anexo-12")
+@worker_endpoint
 async def save_registration(project_id: str, data: VolunteerRegistrationIn, user: AuthUser = Depends(get_current_user)):
     project = _assert_access(project_id, user)
     if project["estado_flujo"] not in {"voluntariado_pendiente_fichas", "voluntariado_observado_inicial"}:
@@ -1312,6 +1321,7 @@ async def _notify_initial_submission(project_id: str, revision: int, generated_b
 
 
 @router.post("/{project_id}/presentar")
+@worker_endpoint
 async def submit_initial(project_id: str, user: AuthUser = Depends(get_current_user)):
     _assert_owner(project_id, user)
     revision = await run_in_threadpool(_present_initial_records, project_id)
@@ -1425,11 +1435,13 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
 
 
 @router.post("/{project_id}/evaluar-inicial")
+@worker_endpoint
 async def evaluate_initial(project_id: str, data: VolunteerEvaluationIn, user: AuthUser = Depends(get_current_user)):
     return await _evaluate(project_id, 12, data, user)
 
 
 @router.post("/{project_id}/iniciar-ejecucion")
+@worker_endpoint
 async def start_execution(project_id: str, data: VolunteerStartIn, user: AuthUser = Depends(get_current_user)):
     project = _assert_owner(project_id, user)
     if project["estado_flujo"] != "voluntariado_memorandum_inicial":
@@ -1452,6 +1464,7 @@ async def start_execution(project_id: str, data: VolunteerStartIn, user: AuthUse
 
 
 @router.post("/{project_id}/anexo-13")
+@worker_endpoint
 async def submit_closure(project_id: str, data: VolunteerClosureIn, user: AuthUser = Depends(get_current_user)):
     project = _assert_owner(project_id, user)
     plan = (_current_submission(project_id, 11) or {}).get("contenido") or {}
@@ -1509,11 +1522,13 @@ async def submit_closure(project_id: str, data: VolunteerClosureIn, user: AuthUs
 
 
 @router.post("/{project_id}/evaluar-final")
+@worker_endpoint
 async def evaluate_final(project_id: str, data: VolunteerEvaluationIn, user: AuthUser = Depends(get_current_user)):
     return await _evaluate(project_id, 13, data, user)
 
 
 @router.post("/{project_id}/certificar")
+@worker_endpoint
 async def certify(project_id: str, data: VolunteerCertificateIn, admin: AuthUser = Depends(require_admin)):
     project = _assert_access(project_id, admin)
     if project["estado_flujo"] != "voluntariado_en_certificacion":
@@ -1539,10 +1554,15 @@ async def certify(project_id: str, data: VolunteerCertificateIn, admin: AuthUser
             "director_nombre": director.get("nombre_completo"),
             "director_cargo": director.get("cargo"),
             "firma_director": director.get("firma_url"),
+            "firma_director_path": director.get("firma_url"),
+            "identificacion": f"DNI: {person.get('dni') or ''}",
+            "nombre_director": director.get("nombre_completo"),
         }
         batch.append((output, certificate_data))
         prepared.append({"certificado_id": certificate_id, "persona": person, "output": output, "codigo": certificate_data["codigo_verificacion"]})
-    await run_in_threadpool(generate_certificate_pdfs_batch, batch)
+    generated = await run_in_threadpool(generate_certificate_pdfs_batch, batch)
+    if any(item["output"].resolve() not in {p.resolve() for p in generated} for item in prepared):
+        raise HTTPException(status_code=500, detail="No se pudieron guardar todos los certificados.")
     state = fetch_one("SELECT catalogo_estado_id FROM catalogo_estado WHERE entidad='certificado' AND LOWER(nombre)='emitido' LIMIT 1")
     if not state:
         execute("INSERT INTO catalogo_estado (catalogo_estado_id,entidad,nombre,descripcion,activo) VALUES (UUID(),'certificado','emitido','Certificado emitido',1)")
@@ -1616,14 +1636,14 @@ def _pdf_path(project_id: str, annex: int) -> Path:
         return output
     if annex == 12:
         bundle = fetch_one("SELECT archivo_url FROM rsu_volunteer_annex12_bundle WHERE proyecto_id=%s AND es_actual=1 LIMIT 1", (project_id,))
-        if not bundle or not Path(str(bundle["archivo_url"])).exists():
+        if not bundle or not restore(bundle["archivo_url"]).exists():
             raise HTTPException(status_code=404, detail="El Anexo 12 consolidado no está disponible.")
-        return Path(str(bundle["archivo_url"]))
+        return restore(bundle["archivo_url"])
     if annex == 13:
         submission = _current_submission(project_id, 13)
         if not submission:
             raise HTTPException(status_code=404, detail="El Anexo 13 no está disponible.")
-        path = Path(str(submission["contenido"].get("pdf_url") or ""))
+        path = restore(submission["contenido"].get("pdf_url"))
         if not path.exists():
             raise HTTPException(status_code=404, detail="El PDF del Anexo 13 no está disponible.")
         return path
@@ -1631,6 +1651,7 @@ def _pdf_path(project_id: str, annex: int) -> Path:
 
 
 @router.get("/{project_id}/anexos/{annex_number}/pdf")
+@worker_endpoint
 async def download_annex(project_id: str, annex_number: int, user: AuthUser = Depends(get_current_user)):
     _assert_access(project_id, user)
     path = await run_in_threadpool(_pdf_path, project_id, int(annex_number))
@@ -1645,9 +1666,9 @@ def download_memorandum(project_id: str, kind: str, user: AuthUser = Depends(get
     if not normalized:
         raise HTTPException(status_code=400, detail="Tipo de memorándum no válido.")
     row = fetch_one("SELECT archivo_pdf_url FROM rsu_volunteer_memorandum WHERE proyecto_id=%s AND tipo=%s LIMIT 1", (project_id, normalized))
-    if not row or not Path(str(row["archivo_pdf_url"])).exists():
+    if not row or not restore(row["archivo_pdf_url"]).exists():
         raise HTTPException(status_code=404, detail="El memorándum no está disponible.")
-    path = Path(str(row["archivo_pdf_url"]))
+    path = restore(row["archivo_pdf_url"])
     return FileResponse(path, media_type="application/pdf", filename=path.name)
 
 
@@ -1669,7 +1690,7 @@ def download_certificate(certificate_id: str, user: AuthUser = Depends(get_curre
         responsible = _responsible(str(row["proyecto_id"]))
         if str(responsible["persona_id"]) != str(user.persona_id):
             raise HTTPException(status_code=403, detail="No puedes descargar el certificado de otra persona.")
-    path = Path(str(row["archivo_url"]))
+    path = restore(row["archivo_url"])
     if not path.exists():
         raise HTTPException(status_code=404, detail="El archivo del certificado no está disponible.")
     filename = certificate_download_filename(row.get("nombre_completo"), row.get("titulo"))

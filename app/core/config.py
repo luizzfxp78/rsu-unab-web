@@ -21,6 +21,17 @@ class Settings(BaseSettings):
     db_ssl_ca: str = ""
     db_ssl_verify: bool = False
 
+    storage_backend: str = "local"
+    r2_bucket_name: str = ""
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_endpoint_url: str = ""
+    db_pool_size: int = 6
+    db_pool_wait_seconds: int = 15
+    schema_init_on_start: bool = True
+    notification_initial_delay_seconds: int = 45
+
     secret_key: str = "cambia-esta-clave-larga"
     access_token_expire_minutes: int = 480
     demo_allow_placeholder_passwords: bool = False
@@ -58,6 +69,17 @@ def get_settings() -> Settings:
             raise RuntimeError("CORS_ORIGINS no puede ser * en producción.")
         if settings.demo_allow_placeholder_passwords:
             raise RuntimeError("No se permiten contraseñas simuladas.")
+    if settings.storage_backend not in {"local", "r2"}:
+        raise RuntimeError("STORAGE_BACKEND debe ser local o r2.")
+    if not 1 <= settings.db_pool_size <= 16 or not 1 <= settings.db_pool_wait_seconds <= 60:
+        raise RuntimeError("Configuración de pool inválida.")
+    if settings.storage_backend == "r2":
+        from urllib.parse import urlsplit
+        parsed = urlsplit(settings.r2_endpoint_url)
+        if not all((settings.r2_bucket_name, settings.r2_access_key_id, settings.r2_secret_access_key)):
+            raise RuntimeError("Configure las credenciales de R2.")
+        if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".r2.cloudflarestorage.com") or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment or parsed.port:
+            raise RuntimeError("R2_ENDPOINT_URL debe ser el endpoint HTTPS de Cloudflare R2.")
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     (settings.upload_dir / "documents").mkdir(parents=True, exist_ok=True)
     settings.private_storage_dir.mkdir(parents=True, exist_ok=True)

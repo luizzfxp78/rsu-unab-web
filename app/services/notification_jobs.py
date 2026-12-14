@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from app.services.worker import run_blocking_coroutine
+from app.core.config import get_settings
 import logging
 from datetime import date, timedelta
 
@@ -140,10 +142,11 @@ async def process_notification_reminders() -> None:
 
 
 async def notification_reminder_loop() -> None:
-    # Revisión inmediata al iniciar y luego una vez por hora.
+    # No bloquear el arranque ni el loop ASGI con consultas remotas.
+    await asyncio.sleep(max(0, get_settings().notification_initial_delay_seconds))
     while True:
         try:
-            await process_notification_reminders()
+            await run_blocking_coroutine(process_notification_reminders)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001

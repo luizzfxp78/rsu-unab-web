@@ -20,3 +20,5 @@ data/
 .DS_Store
 
 !.env.render.example
+.pytest_cache/
+tests/

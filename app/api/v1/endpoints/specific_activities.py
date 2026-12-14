@@ -1,4 +1,7 @@
 from __future__ import annotations
+from app.services.worker import worker_endpoint
+
+from app.services.object_storage import persist, restore
 
 import base64
 import binascii
@@ -269,6 +272,7 @@ def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn],
         file_id = str(uuid4())
         output = base / f"{file_id}{extension}"
         output.write_bytes(content)
+        persist(output)
         created.append(output)
         label_lower = str(item.label or "").lower()
         if "asesor" in label_lower:
@@ -860,6 +864,7 @@ def list_activities(user: AuthUser = Depends(get_current_user)):
 
 
 @router.post("")
+@worker_endpoint
 async def create_activity(data: ActivityCreateIn, user: AuthUser = Depends(get_current_user)):
     _assert_activity_write_access(user)
     leadership = _validate_team(user.persona_id, data.miembros)
@@ -962,6 +967,7 @@ def detail(project_id: str, user: AuthUser = Depends(get_current_user)):
 
 
 @router.put("/{project_id}/subsanar-plan")
+@worker_endpoint
 async def correct_plan(project_id: str, data: ActivityCreateIn, user: AuthUser = Depends(get_current_user)):
     _assert_activity_write_access(user)
     activity = _assert_access(project_id, user)
@@ -1132,12 +1138,14 @@ async def _evaluate(project_id: str, annex: int, data: ActivityEvaluationIn, rev
 
 
 @router.post("/{project_id}/evaluar-plan")
+@worker_endpoint
 async def evaluate_plan(project_id: str, data: ActivityEvaluationIn, reviewer: AuthUser = Depends(require_project_reviewer)):
     _assert_activity_write_access(reviewer)
     return await _evaluate(project_id, 9, data, reviewer)
 
 
 @router.post("/{project_id}/iniciar-ejecucion")
+@worker_endpoint
 async def start_execution(project_id: str, data: ActivityStartIn, user: AuthUser = Depends(get_current_user)):
     _assert_activity_write_access(user)
     activity = _assert_access(project_id, user)
@@ -1161,6 +1169,7 @@ async def start_execution(project_id: str, data: ActivityStartIn, user: AuthUser
 
 
 @router.post("/{project_id}/anexo-10")
+@worker_endpoint
 async def submit_closure(project_id: str, data: ActivityClosureIn, user: AuthUser = Depends(get_current_user)):
     _assert_activity_write_access(user)
     activity = _assert_access(project_id, user)
@@ -1215,12 +1224,14 @@ async def submit_closure(project_id: str, data: ActivityClosureIn, user: AuthUse
 
 
 @router.post("/{project_id}/evaluar-cierre")
+@worker_endpoint
 async def evaluate_closure(project_id: str, data: ActivityEvaluationIn, reviewer: AuthUser = Depends(require_project_reviewer)):
     _assert_activity_write_access(reviewer)
     return await _evaluate(project_id, 10, data, reviewer)
 
 
 @router.post("/{project_id}/certificar")
+@worker_endpoint
 async def certify(project_id: str, data: ActivityCertificateIn, admin: AuthUser = Depends(require_admin)):
     _assert_activity_write_access(admin)
     activity = _assert_access(project_id, admin)
@@ -1235,7 +1246,7 @@ async def certify(project_id: str, data: ActivityCertificateIn, admin: AuthUser 
         raise HTTPException(status_code=400, detail="La actividad aún no está lista para certificación.")
     roles = _validate_authorities(project_id)
     director = roles["director_rsu"]
-    signature = Path(str(director.get("firma_url") or ""))
+    signature = restore(director.get("firma_url"))
     if not signature.exists():
         raise HTTPException(status_code=400, detail="La Dirección de RSU debe tener una firma institucional registrada.")
     emitted = data.fecha_emision or date.today()
@@ -1316,7 +1327,7 @@ def download_annex(project_id: str, annex: int, user: AuthUser = Depends(get_cur
         revision = int((row or {}).get("revision") or 0)
         if revision <= 0:
             raise HTTPException(status_code=404, detail="El Anexo 9 aún no ha sido emitido.")
-    output = _pdf_path(project_id, annex, revision)
+    output = restore(_pdf_path(project_id, annex, revision).resolve())
     if not output.exists() or output.stat().st_size <= 0:
         generate_activity_pdf(annex, output, _annex_pdf_data(project_id, annex))
     title = _slug(_activity_payload(project_id)["titulo"])
@@ -1329,7 +1340,7 @@ def download_memorandum(project_id: str, kind: Literal["aprobacion", "final"], u
     row = fetch_one("SELECT * FROM rsu_specific_activity_memorandum WHERE proyecto_id=%s AND tipo=%s", (project_id, kind))
     if not row:
         raise HTTPException(status_code=404, detail="El memorándum aún no ha sido emitido.")
-    path = Path(str(row.get("archivo_pdf_url") or row.get("archivo_docx_url") or ""))
+    path = restore(row.get("archivo_pdf_url") or row.get("archivo_docx_url"))
     if not path.exists():
         raise HTTPException(status_code=404, detail="No se encontró el archivo del memorándum.")
     title = _slug(_activity_payload(project_id)["titulo"])
@@ -1357,24 +1368,25 @@ def complete_documentation(project_id: str, user: AuthUser = Depends(get_current
                     revision = int((row or {}).get("revision") or 0)
                     if revision <= 0:
                         continue
-                path = _pdf_path(project_id, annex, revision)
+                path = restore(_pdf_path(project_id, annex, revision).resolve())
                 if not path.exists():
                     generate_activity_pdf(annex, path, _annex_pdf_data(project_id, annex))
                 zf.write(path, f"{title}-anexo-{annex}.pdf")
             except Exception:
                 continue
         for memo in fetch_all("SELECT * FROM rsu_specific_activity_memorandum WHERE proyecto_id=%s", (project_id,)):
-            path = Path(str(memo.get("archivo_pdf_url") or ""))
+            path = restore(memo.get("archivo_pdf_url"))
             if path.exists():
                 zf.write(path, f"{title}-memorandum_{memo['tipo']}.pdf")
         for cert in fetch_all("SELECT c.archivo_url,CONCAT_WS(' ',p.nombres,p.apellidos) AS participante FROM certificado c INNER JOIN persona p ON p.persona_id=c.persona_id WHERE c.proyecto_id=%s", (project_id,)):
-            path = Path(str(cert.get("archivo_url") or ""))
+            path = restore(cert.get("archivo_url"))
             if path.exists():
                 zf.write(
                     path,
                     f"certificados/{certificate_download_filename(cert.get('participante'), activity.get('titulo'))}",
                 )
         zf.writestr("LEEME.txt", f"Expediente de la actividad específica: {activity['titulo']}\nEstado: {activity['estado_flujo']}\n")
+    persist(archive)
     return FileResponse(str(archive), media_type="application/zip", filename=archive.name)
 
 
@@ -1392,7 +1404,7 @@ def download_certificate(certificate_id: str, user: AuthUser = Depends(get_curre
         raise HTTPException(status_code=404, detail="Certificado no encontrado.")
     if not _can_access(str(row["proyecto_id"]), user):
         raise HTTPException(status_code=403, detail="No tienes acceso a este certificado.")
-    path = Path(str(row.get("archivo_url") or ""))
+    path = restore(row.get("archivo_url"))
     if not path.exists():
         raise HTTPException(status_code=404, detail="No se encontró el archivo del certificado.")
     return FileResponse(

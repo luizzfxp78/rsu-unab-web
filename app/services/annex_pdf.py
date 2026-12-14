@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 from pathlib import Path
 import hashlib
 import json
@@ -78,13 +80,15 @@ def _file_signature(path_value: Any) -> dict[str, Any] | None:
         return None
     try:
         path = Path(str(path_value))
+        if not path.is_file():
+            path = restore(path_value)
         stat = path.stat()
     except (OSError, ValueError):
         return {"path": str(path_value), "missing": True}
     return {
         "path": str(path.resolve()),
         "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
 
 
@@ -196,6 +200,8 @@ def ensure_annex_pdf_cached(
     fingerprint_path = output_path.with_suffix(output_path.suffix + ".sha256")
 
     def is_current() -> bool:
+        restore(output_path.resolve())
+        restore(fingerprint_path.resolve())
         if not output_path.exists() or output_path.stat().st_size <= 0:
             return False
         try:
@@ -229,6 +235,8 @@ def ensure_annex_pdf_cached(
             os.replace(temporary, output_path)
             temporary_fingerprint.write_text(fingerprint, encoding="utf-8")
             os.replace(temporary_fingerprint, fingerprint_path)
+            persist(output_path)
+            persist(fingerprint_path)
         finally:
             try:
                 temporary.unlink(missing_ok=True)
@@ -369,7 +377,7 @@ def _workflow_signature_files(project: dict[str, Any], annex_number: int) -> lis
             number = int(item.get("anexo_numero") or 0)
         except (TypeError, ValueError):
             continue
-        path = Path(str(item.get("archivo_url") or ""))
+        path = restore(item.get("archivo_url"))
         if number != annex_number or not path.exists():
             continue
         if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
@@ -382,7 +390,7 @@ def _workflow_signature_files(project: dict[str, Any], annex_number: int) -> lis
 
 def _signature_image(path: str | Path, max_width: float = 4.0 * cm, max_height: float = 1.45 * cm):
     try:
-        image = PdfImage(str(path))
+        image = PdfImage(str(restore(path)))
         width = float(image.imageWidth or 1)
         height = float(image.imageHeight or 1)
         scale = min(max_width / width, max_height / height, 1.0)

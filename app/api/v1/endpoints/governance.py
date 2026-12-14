@@ -1,4 +1,7 @@
 from __future__ import annotations
+from app.services.worker import worker_endpoint
+
+from app.services.object_storage import persist, restore
 
 import hashlib
 import os
@@ -206,6 +209,7 @@ def list_annex_templates(
 
 
 @router.post("/plantillas-anexos", status_code=status.HTTP_201_CREATED)
+@worker_endpoint
 async def upload_annex_template(
     modulo: str = Form(...),
     codigo_anexo: str = Form(...),
@@ -266,6 +270,7 @@ async def upload_annex_template(
                 (module_key, annex_code),
             )
             os.replace(temporary_path, final_path)
+            persist(final_path)
             cursor.execute(
                 """
                 INSERT INTO rsu_annex_reference_template (
@@ -378,7 +383,7 @@ def download_annex_template(
     if not row:
         raise HTTPException(status_code=404, detail="La plantilla solicitada no está disponible.")
     stored_path = Path(str(row.get("ruta_archivo") or ""))
-    path = stored_path if stored_path.is_absolute() else (_template_storage_dir() / stored_path)
+    path = restore(stored_path if stored_path.is_absolute() else (_template_storage_dir() / stored_path).resolve())
     if not path.is_file():
         raise HTTPException(status_code=404, detail="El archivo PDF de la plantilla no se encuentra en el servidor.")
     return FileResponse(

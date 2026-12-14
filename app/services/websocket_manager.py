@@ -1,3 +1,4 @@
+import asyncio
 from typing import Dict, List
 
 from fastapi import WebSocket
@@ -6,8 +7,12 @@ from fastapi.encoders import jsonable_encoder
 
 class WebSocketManager:
     def __init__(self) -> None:
+        self._loop = None
         self._connections: Dict[str, List[WebSocket]] = {}
         self._user_context: Dict[str, dict[str, str]] = {}
+
+    def bind_loop(self):
+        self._loop = asyncio.get_running_loop()
 
     async def connect(
         self,
@@ -33,6 +38,9 @@ class WebSocketManager:
             self._user_context.pop(user_id, None)
 
     async def send_to_user(self, user_id: str, payload: dict) -> None:
+        if self._loop is not None and asyncio.get_running_loop() is not self._loop:
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self.send_to_user(user_id, payload), self._loop))
+            return
         dead: List[WebSocket] = []
         for ws in self._connections.get(user_id, []):
             try:
@@ -58,6 +66,9 @@ class WebSocketManager:
         return role in normalized or user_type in normalized
 
     async def broadcast(self, payload: dict) -> None:
+        if self._loop is not None and asyncio.get_running_loop() is not self._loop:
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self.broadcast(payload), self._loop))
+            return
         audience = payload.get("audience") or []
         for user_id in list(self._connections.keys()):
             if self._matches_audience(self._user_context.get(user_id, {}), list(audience)):

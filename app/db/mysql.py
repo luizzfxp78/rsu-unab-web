@@ -11,29 +11,72 @@ class DatabaseError(RuntimeError):
     pass
 
 
-@contextmanager
-def get_connection() -> Iterable[MySQLConnection]:
+import threading
+import queue
+from functools import lru_cache
+
+
+def _new_connection():
     settings = get_settings()
     tls = {}
     if settings.db_ssl_verify:
         tls = {"ssl_ca": settings.db_ssl_ca, "ssl_verify_cert": True, "ssl_verify_identity": True, "ssl_disabled": False}
-    conn = mysql.connector.connect(
-        host=settings.db_host,
-        port=settings.db_port,
-        user=settings.db_user,
-        password=settings.db_password,
-        database=settings.db_name,
-        charset="utf8mb4",
-        collation="utf8mb4_unicode_ci",
-        use_unicode=True,
-        autocommit=False,
-        connection_timeout=10,
-        **tls,
+    return mysql.connector.connect(
+        host=settings.db_host, port=settings.db_port, user=settings.db_user,
+        password=settings.db_password, database=settings.db_name,
+        charset="utf8mb4", collation="utf8mb4_unicode_ci", use_unicode=True,
+        autocommit=False, connection_timeout=10, read_timeout=30, write_timeout=30, **tls,
     )
+
+
+@lru_cache(maxsize=1)
+def _pool():
+    size = get_settings().db_pool_size
+    return threading.BoundedSemaphore(size), queue.LifoQueue(maxsize=size)
+
+
+def _discard(conn):
     try:
-        yield conn
-    finally:
         conn.close()
+    except Exception:
+        pass
+
+
+@contextmanager
+def get_connection() -> Iterable[MySQLConnection]:
+    slots, idle = _pool()
+    if not slots.acquire(timeout=get_settings().db_pool_wait_seconds):
+        raise DatabaseError("Pool MySQL ocupado; vuelva a intentar.")
+    conn = None
+    reusable = False
+    try:
+        try:
+            conn = idle.get_nowait()
+        except queue.Empty:
+            conn = _new_connection()
+        else:
+            try:
+                conn.ping(reconnect=False)
+            except Exception:
+                _discard(conn)
+                conn = None
+                conn = _new_connection()
+        yield conn
+        reusable = True
+    finally:
+        try:
+            if conn is not None:
+                # Never return a connection with an open transaction or unread results.
+                try:
+                    conn.rollback()
+                    if reusable:
+                        idle.put_nowait(conn)
+                    else:
+                        _discard(conn)
+                except Exception:
+                    _discard(conn)
+        finally:
+            slots.release()
 
 
 def fetch_all(query: str, params: Sequence[Any] | None = None) -> List[Dict[str, Any]]:

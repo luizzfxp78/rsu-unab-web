@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.object_storage import persist, restore
+
 from datetime import date
 from pathlib import Path
 import re
@@ -104,7 +106,7 @@ def _fallback_memorandum_pdf(
         Spacer(1, 8), Paragraph(number, title_style), Spacer(1, 10), table, Spacer(1, 16),
         Paragraph(body, body_style), Spacer(1, 10), Paragraph(follow_up, body_style), Spacer(1, 22),
     ]
-    sig = Path(str(signature_path or ""))
+    sig = restore(signature_path)
     if sig.exists() and sig.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
         image = Image(str(sig)); image._restrictSize(4.2*cm, 1.8*cm); story.extend([image, Spacer(1, 2)])
     story.extend([Paragraph("____________________________________________", center), Paragraph(f"<b>{sender_name.upper()}</b><br/>{sender_title}", center), Spacer(1, 14)])
@@ -158,7 +160,7 @@ def generate_memorandum(
         signature_paragraph = paragraphs[7]
         _clear_paragraph(signature_paragraph)
         signature_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        signature_path = Path(str(director_signature_path or ""))
+        signature_path = restore(director_signature_path)
         if signature_path.exists() and signature_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
             signature_paragraph.add_run().add_picture(str(signature_path), width=Cm(3.5))
             signature_paragraph.add_run("\n")
@@ -204,7 +206,8 @@ def generate_memorandum(
             body=body_text, follow_up=follow_text, signature_path=director_signature_path,
             cc_lines=[f"Vicepresidencia Académica: {str((vice_president or {}).get('nombre_completo') or 'Autoridad registrada')}", "Archivo"],
         )
-    return docx_path, pdf_path if pdf_path.exists() and pdf_path.stat().st_size > 0 else None
+    persist(docx_path)
+    return docx_path, persist(pdf_path) if pdf_path.exists() and pdf_path.stat().st_size > 0 else None
 
 
 def generate_certificate_memorandum(
@@ -274,7 +277,7 @@ def generate_certificate_memorandum(
         signature_paragraph = paragraphs[7]
         _clear_paragraph(signature_paragraph)
         signature_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        signature_path = Path(str(director_signature_path or ""))
+        signature_path = restore(director_signature_path)
         if signature_path.exists() and signature_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
             signature_paragraph.add_run().add_picture(str(signature_path), width=Cm(3.5))
             signature_paragraph.add_run("\n")
@@ -313,4 +316,5 @@ def generate_certificate_memorandum(
             sender_name=director_name, sender_title=director_title, subject=subject, body=body, follow_up=follow_up,
             signature_path=director_signature_path, cc_lines=[f"Responsable del proyecto: {responsible_name}", "Archivo"],
         )
-    return docx_path, pdf_path if pdf_path.exists() and pdf_path.stat().st_size > 0 else None
+    persist(docx_path)
+    return docx_path, persist(pdf_path) if pdf_path.exists() and pdf_path.stat().st_size > 0 else None
