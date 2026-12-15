@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.services.report_members import attach_member_search
 from app.services.worker import worker_endpoint
 
 from app.services.object_storage import persist, restore
@@ -1132,7 +1133,7 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
         """,
         tuple(params),
     )
-    return rows
+    return attach_member_search(rows, user)
 
 
 @router.get('/mi-ficha-datos')

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.services.report_members import attach_member_search
 from app.services.worker import worker_endpoint
 
 from app.services.object_storage import persist, restore
@@ -1015,7 +1016,7 @@ def list_activities(user: AuthUser = Depends(get_current_user)):
         project_id = str(row.get("proyecto_id") or "")
         row["puede_evaluar_inicial"] = bool(_assignment_for_user(project_id, 9, user))
         row["puede_evaluar_final"] = bool(_assignment_for_user(project_id, 10, user))
-    return rows
+    return attach_member_search(rows, user)
 
 
 @router.post("")

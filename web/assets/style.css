@@ -53,3 +53,22 @@ body:has(#profile-layer) #toast{bottom:120px}
 .volunteer-evaluation .registered-summary>div,.volunteer-evaluation .eval-project-grid{grid-template-columns:minmax(0,1fr)}
 .volunteer-evaluation .eval-source .volunteer-eval-values{display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
 .volunteer-evaluation .eval-source .volunteer-eval-values>div{display:block;white-space:pre-wrap}
+
+/* V12.14: report data and printed detail use the same table. */
+.report-filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+#reportbody{min-width:0;max-width:100%}
+.report-multiline{white-space:pre-wrap;overflow-wrap:anywhere;min-width:140px}
+#reportbody .table{min-width:1500px}#reportbody .table th{white-space:normal}#reportbody .table td{overflow-wrap:anywhere;vertical-align:top}
+.report-print-heading{margin-bottom:12px}.report-print-heading p{color:var(--muted)}
+@media(max-width:650px){.report-filters{grid-template-columns:1fr}}
+@media print{
+ @page{size:A4 landscape;margin:10mm}
+ body:has(#reportbody) .sidebar,body:has(#reportbody) .topbar,body:has(#reportbody) .heading .actions,body:has(#reportbody) .report-filters,body:has(#reportbody) #toast,body:has(#reportbody) .report-charts,body:has(#reportbody) #reportbody .kpis,body:has(#reportbody) .report-detail-heading p{display:none!important}
+ body:has(#reportbody),body:has(#reportbody) .workspace,body:has(#reportbody) .content{background:#fff!important;margin:0!important;padding:0!important;width:100%!important;max-width:none!important;display:block!important}
+ body:has(#reportbody) .heading{margin-bottom:8px}body:has(#reportbody) .heading p{display:none}
+ #reportbody .panel,#reportbody .tablewrap{overflow:visible!important;border:0!important;padding:0!important;display:block!important}
+ #reportbody .table{min-width:0!important;width:100%!important;font-size:7.5pt;table-layout:fixed}#reportbody .table th,#reportbody .table td{padding:3px;border:1px solid #aaa;white-space:normal;overflow-wrap:anywhere}
+ #reportbody .table th:first-child{width:3%}#reportbody .table th:nth-child(2){width:11%}#reportbody .table th:nth-child(3){width:16%}
+ #reportbody .report-multiline{min-width:0!important}#reportbody .table thead{display:table-header-group}#reportbody .table tr{break-inside:auto}#reportbody .badge{white-space:normal;font-size:7pt;padding:0;background:none!important}#reportbody .badge:before{display:none}
+ #reportbody .tablefoot{background:white;padding:5px 0}#reportbody .report-print-heading{margin:5px 0 12px}
+}

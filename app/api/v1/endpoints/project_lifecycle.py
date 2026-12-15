@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.services.report_members import attach_member_search
 from app.services.worker import worker_endpoint
 
 from app.services.object_storage import persist, restore
@@ -1319,7 +1320,7 @@ def list_lifecycle_projects(user: AuthUser = Depends(get_current_user)):
         _expire_if_needed(row)
         responsible_person_id = str(row.pop("responsable_persona_id", "") or "")
         row["facultad"] = _person_faculty(responsible_person_id) if responsible_person_id else ""
-    return rows
+    return attach_member_search(rows, user)
 
 
 @router.post("/proyectos")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from io import BytesIO
+from math import ceil
 import re
 from typing import Any, Sequence
 from xml.etree import ElementTree
@@ -119,7 +120,7 @@ def build_table_workbook(
         raise ValueError("El reporte debe contener al menos una columna.")
 
     numeric_columns = numeric_columns or set()
-    column_widths = [7, 18, 38, 48, 34, 30, 18, 18, 42]
+    column_widths = [7, 20, 38, 48, 34, 30, 13, 13, 36, 25, 18, 25]
     max_col = len(headers)
     max_row = max(4, 4 + len(rows))
     end_col = _column_name(max_col)
@@ -153,10 +154,12 @@ def build_table_workbook(
                 cells.append(_number_cell(reference, value, 6))
             else:
                 clean_value = _clean_text(value)
-                max_lines = max(max_lines, clean_value.count("\n") + 1)
+                width = column_widths[col_index - 1] if col_index <= len(column_widths) else 18
+                wrapped_lines = sum(max(1, ceil(len(line) / max(1, width - 3))) for line in clean_value.split("\n"))
+                max_lines = max(max_lines, wrapped_lines)
                 cell_style = 5 if col_index in {1, 2, 7, 8} else style_text
                 cells.append(_inline_cell(reference, clean_value, cell_style))
-        row_height = min(120, max(42, 15 * max_lines + 12))
+        row_height = min(409, max(42, 15 * max_lines + 12))
         sheet_rows.append(
             f'<row r="{row_index}" ht="{row_height}" customHeight="1">'
             + "".join(cells)
@@ -241,6 +244,7 @@ def build_table_workbook(
   <workbookPr date1904="0"/>
   <bookViews><workbookView activeTab="0" firstSheet="0"/></bookViews>
   <sheets><sheet name="{safe_sheet}" sheetId="1" state="visible" r:id="rId1"/></sheets>
+  <definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">'{safe_sheet.replace(chr(39), chr(39)*2)}'!$A$1:${end_col}${max_row}</definedName><definedName name="_xlnm.Print_Titles" localSheetId="0">'{safe_sheet.replace(chr(39), chr(39)*2)}'!$1:$4</definedName></definedNames>
   <calcPr calcId="191029" fullCalcOnLoad="1"/>
 </workbook>'''
     workbook_rels = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

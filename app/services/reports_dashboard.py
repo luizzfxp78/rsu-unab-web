@@ -14,6 +14,7 @@ from app.schemas.auth import AuthUser
 from app.services.dashboard_period_filter import convocation_period_filter, project_period_filter
 from app.services.rsu_hours import calculate_rsu_person_hours
 from app.services.simple_xlsx import build_table_workbook
+from app.services.report_members import project_members
 
 
 _REPORT_ROLES = {
@@ -53,14 +54,11 @@ def _periods() -> list[dict[str, Any]]:
 def _resolve_period(value: str | None) -> tuple[str | None, list[dict[str, Any]]]:
     periods = _periods()
     raw = str(value or "").strip()
-    if raw.lower() in {"all", "todos", "*"}:
+    if raw.lower() in {"", "all", "todos", "*"}:
         return None, periods
     if raw and any(str(row.get("periodo_academico_id")) == raw for row in periods):
         return raw, periods
-    active = next((row for row in periods if bool(row.get("activo"))), None)
-    if not active and periods:
-        active = periods[0]
-    return (str(active.get("periodo_academico_id")) if active else None), periods
+    raise HTTPException(422, "El período académico seleccionado no existe.")
 
 
 def _faculties() -> list[str]:
@@ -72,30 +70,41 @@ def _faculties() -> list[str]:
         ORDER BY facultad
         """
     )
-    return [str(row.get("facultad")) for row in rows if row.get("facultad")]
+    names = {str(row.get("facultad")).strip() for row in rows if row.get("facultad")}
+    actual = fetch_all(f"""SELECT DISTINCT COALESCE(NULLIF(TRIM(rf.facultad),''),'Sin facultad') AS facultad FROM proyecto p {_responsible_faculty_join()}""")
+    names.update(str(row["facultad"]).strip() for row in actual if row.get("facultad"))
+    return sorted(names, key=str.casefold)
 
 
 def _resolve_faculty(user: AuthUser, value: str | None, faculties: list[str]) -> str | None:
     assigned = str(user.facultad_asignada or "").strip()
-    if _role(user) == "director_facultad" and assigned:
+    if _role(user) == "director_facultad":
+        if not assigned:
+            raise HTTPException(403, "No tienes una facultad asignada para consultar reportes.")
         return assigned
     raw = str(value or "").strip()
     if raw.lower() in {"", "all", "todos", "*"}:
         return None
-    return raw if raw in faculties else None
+    if raw not in faculties:
+        raise HTTPException(422, "La facultad seleccionada no existe.")
+    return raw
 
 
 def _responsible_faculty_join() -> str:
     return """
         LEFT JOIN (
             SELECT rp_fac.proyecto_id,
-                   MAX(COALESCE(dd.facultad,de.facultad,usr.facultad,'')) AS facultad
+                   MAX(COALESCE(NULLIF(TRIM(dd.facultad),''),NULLIF(TRIM(de.facultad),''),NULLIF(TRIM(da.facultad),''),NULLIF(TRIM(ap.facultad),''),NULLIF(TRIM(a.area),''),NULLIF(TRIM(usr.facultad),''),'')) AS facultad
             FROM rol_proyecto rp_fac
             INNER JOIN catalogo_rol cr_fac ON cr_fac.rol_id=rp_fac.rol_id
             LEFT JOIN docente doc ON doc.persona_id=rp_fac.persona_id
             LEFT JOIN estudiante est ON est.persona_id=rp_fac.persona_id
             LEFT JOIN departamento_academico dd ON dd.departamento_academico_id=doc.departamento_academico_id
             LEFT JOIN departamento_academico de ON de.departamento_academico_id=est.departamento_academico_id
+            LEFT JOIN rsu_person_affiliation af ON af.persona_id=rp_fac.persona_id
+            LEFT JOIN departamento_academico da ON da.departamento_academico_id=af.departamento_academico_id
+            LEFT JOIN administrativo a ON a.persona_id=rp_fac.persona_id
+            LEFT JOIN rsu_authority_profile ap ON ap.persona_id=rp_fac.persona_id AND ap.activo=1
             LEFT JOIN usuario u_fac ON u_fac.persona_id=rp_fac.persona_id
             LEFT JOIN rsu_user_system_role usr ON usr.usuario_id=u_fac.usuario_id AND usr.activo=1
             WHERE rp_fac.activo=1 AND LOWER(cr_fac.nombre)='responsable'
@@ -106,10 +115,10 @@ def _responsible_faculty_join() -> str:
 
 def _project_where(period_id: str | None, faculty: str | None) -> tuple[str, tuple[Any, ...]]:
     period_clause, period_values = project_period_filter(period_id, "p", "cv")
-    clauses = [period_clause]
+    clauses = [period_clause, "NOT EXISTS (SELECT 1 FROM rsu_project_workflow deleted WHERE deleted.proyecto_id=p.proyecto_id AND deleted.eliminado_logico=1)"]
     params: list[Any] = list(period_values)
     if faculty:
-        clauses.append("COALESCE(NULLIF(TRIM(rf.facultad),''),'Sin facultad')=%s")
+        clauses.append("LOWER(COALESCE(NULLIF(TRIM(rf.facultad),''),'Sin facultad'))=LOWER(TRIM(%s))")
         params.append(faculty)
     return " AND ".join(f"({clause})" for clause in clauses), tuple(params)
 
@@ -459,10 +468,11 @@ def build_reports_dashboard(
     faculties = _faculties()
     selected_period, periods = _resolve_period(period_id)
     selected_faculty = _resolve_faculty(user, faculty, faculties)
-    if _role(user) == "director_facultad" and selected_faculty and selected_faculty not in faculties:
+    if _role(user) == "director_facultad":
         faculties = [selected_faculty]
     summaries = _module_summaries(selected_period, selected_faculty)
     counts = _summary(selected_period, selected_faculty)
+    rows = _export_rows(selected_period, selected_faculty)
     selected_period_row = next(
         (row for row in periods if str(row.get("periodo_academico_id")) == str(selected_period)),
         None,
@@ -484,6 +494,7 @@ def build_reports_dashboard(
         "selected_faculty": selected_faculty or "all",
         "selected_period_id": selected_period or "all",
         "selected_period_name": str((selected_period_row or {}).get("nombre") or "Todos los ciclos"),
+        "rows": rows,
         "module_summaries": summaries,
         "module_distribution": _module_distribution(selected_period, selected_faculty, summaries),
         "trend": _trend(selected_period, selected_faculty),
@@ -518,15 +529,13 @@ def _walk_numeric_beneficiaries(value: Any) -> list[int]:
 def _beneficiary_counts(project_ids: list[str], population_by_project: dict[str, Any]) -> dict[str, int]:
     if not project_ids:
         return {}
-    placeholders = ",".join(["%s"] * len(project_ids))
-    rows = fetch_all(
-        f"""
-        SELECT proyecto_id, contenido_json
-        FROM rsu_annex_submission
-        WHERE es_actual=1 AND proyecto_id IN ({placeholders})
-        """,
-        tuple(project_ids),
-    )
+    rows = []
+    for offset in range(0, len(project_ids), 200):
+        batch = project_ids[offset:offset+200]
+        placeholders = ",".join(["%s"] * len(batch))
+        rows.extend(fetch_all(
+            f"""SELECT proyecto_id, contenido_json FROM rsu_annex_submission
+            WHERE es_actual=1 AND proyecto_id IN ({placeholders})""", tuple(batch)))
     values: dict[str, list[int]] = defaultdict(list)
     for row in rows:
         try:
@@ -551,6 +560,8 @@ def _export_rows(period_id: str | None, faculty: str | None) -> list[dict[str, A
     rows = fetch_all(
         f"""
         SELECT p.proyecto_id, p.titulo, p.poblacion_objetivo,
+               COALESCE(pa.nombre,'Sin período') AS periodo_academico,
+               COALESCE(rpw.estado_flujo,saw.estado_flujo,rvw.estado_flujo,ce.nombre) AS estado_flujo,
                CONCAT(la.codigo,'-',la.nombre) AS linea_accion,
                tp.nombre AS tipo, ce.nombre AS estado,
                COALESCE(NULLIF(TRIM(rf.facultad),''),'Sin facultad') AS facultad,
@@ -560,11 +571,6 @@ def _export_rows(period_id: str | None, faculty: str | None) -> list[dict[str, A
                  (SELECT MAX(ep.fecha_evaluacion) FROM evaluacion_proyecto ep
                    WHERE ep.proyecto_id=p.proyecto_id AND ep.resultado='aprobado')
                ) AS fecha_aprobacion,
-               GROUP_CONCAT(DISTINCT CONCAT(pe.nombres,' ',pe.apellidos,'-',cr.nombre)
-                 ORDER BY CASE WHEN LOWER(cr.nombre)='responsable' THEN 0 ELSE 1 END,
-                          pe.apellidos,pe.nombres SEPARATOR '\n') AS participantes,
-               COUNT(DISTINCT CASE WHEN rp.activo=1 AND LOWER(cr.nombre)<>'responsable'
-                    THEN rp.persona_id END) AS colaboradores,
                COALESCE(
                  (SELECT ae.observaciones FROM rsu_annex_evaluation ae
                    WHERE ae.proyecto_id=p.proyecto_id AND NULLIF(TRIM(ae.observaciones),'') IS NOT NULL
@@ -583,22 +589,21 @@ def _export_rows(period_id: str | None, faculty: str | None) -> list[dict[str, A
         LEFT JOIN rsu_project_workflow rpw ON rpw.proyecto_id=p.proyecto_id
         LEFT JOIN rsu_specific_activity_workflow saw ON saw.proyecto_id=p.proyecto_id
         LEFT JOIN rsu_volunteer_workflow rvw ON rvw.proyecto_id=p.proyecto_id
-        LEFT JOIN rol_proyecto rp ON rp.proyecto_id=p.proyecto_id AND rp.activo=1
-        LEFT JOIN catalogo_rol cr ON cr.rol_id=rp.rol_id
-        LEFT JOIN persona pe ON pe.persona_id=rp.persona_id
+        LEFT JOIN periodo_academico pa ON pa.periodo_academico_id=COALESCE(p.periodo_academico_id,cv.periodo_academico_id)
         WHERE {where}
-        GROUP BY p.proyecto_id,p.titulo,p.poblacion_objetivo,la.codigo,la.nombre,tp.nombre,
-                 ce.nombre,rf.facultad,saw.fecha_aprobacion_final,rvw.fecha_aprobacion_final,
-                 rpw.fecha_finalizacion,saw.fecha_aprobacion_inicial,rvw.fecha_aprobacion_inicial,
-                 rpw.fecha_aprobacion_direccion
         ORDER BY COALESCE(fecha_aprobacion,p.fecha_presentacion,p.fecha_creacion) DESC,p.titulo
         """,
         params,
     )
     ids = [str(row.get("proyecto_id")) for row in rows]
+    teams = project_members(ids)
     beneficiaries = _beneficiary_counts(ids, {str(row.get("proyecto_id")): row.get("poblacion_objetivo") for row in rows})
     for row in rows:
         project_id = str(row.get("proyecto_id"))
+        team = teams.get(project_id, [])
+        row["participantes"] = "\n".join(f"{m['nombres']} {m['apellidos']} - {m['rol']}" for m in team)
+        row["colaboradores"] = len({str(m["persona_id"]) for m in team if str(m["rol"]).lower() != "responsable"})
+        row["responsable"] = next((f"{m['nombres']} {m['apellidos']}" for m in team if str(m["rol"]).lower() == "responsable"), "Sin responsable")
         approved_at = row.get("fecha_aprobacion")
         if isinstance(approved_at, (date, datetime)):
             date_text = approved_at.strftime("%d/%m/%Y")
@@ -607,6 +612,7 @@ def _export_rows(period_id: str | None, faculty: str | None) -> list[dict[str, A
         state = str(row.get("estado") or "Sin estado")
         row["aprobacion"] = f"Aprobado · {date_text}" if date_text else state
         row["beneficiarios"] = int(beneficiaries.get(project_id) or 0)
+        row.pop("poblacion_objetivo", None)
     return rows
 
 
@@ -636,6 +642,9 @@ def build_reports_excel(
                 int(row.get("colaboradores") or 0),
                 int(row.get("beneficiarios") or 0),
                 row.get("observaciones") or "",
+                row.get("facultad") or "",
+                row.get("periodo_academico") or "",
+                row.get("estado_flujo") or "",
             ]
         )
     headers = [
@@ -648,6 +657,9 @@ def build_reports_excel(
         "N° de colaboradores",
         "N° de beneficiarios",
         "Obs.",
+        "Facultad",
+        "Período académico",
+        "Estado del expediente",
     ]
     subtitle = f"Facultad: {faculty_name}  |  Ciclo académico: {period_name}  |  Registros: {len(table)}"
     content = build_table_workbook(
