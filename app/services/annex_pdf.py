@@ -165,7 +165,7 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
         row["archivo"] = _file_signature(item.get("archivo_url"))
         file_rows.append(row)
     payload = {
-        "cache_version": _ANNEX_CACHE_VERSION,
+        "cache_version": _ANNEX_CACHE_VERSION + ("-v129-layout" if annex_number in {2, 3} else ""),
         "annex_number": annex_number,
         "template_name": TEMPLATE_NAMES.get(annex_number),
         "template": _file_signature(template),

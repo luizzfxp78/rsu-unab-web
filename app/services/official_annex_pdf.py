@@ -24,11 +24,11 @@ from uuid import uuid4
 from typing import Any, Iterable
 
 from docx import Document
-from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE
+from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Pt
+from docx.shared import Cm, Pt, Twips
 from PIL import Image, ImageChops, ImageOps
 
 
@@ -297,8 +297,10 @@ def _signature_files(project: dict[str, Any], annex_number: int) -> list[dict[st
             number = int(item.get("anexo_numero") or 0)
         except (TypeError, ValueError):
             continue
+        if number != annex_number:
+            continue
         path = restore(item.get("archivo_url"))
-        if number != annex_number or not path.exists():
+        if not path.is_file():
             continue
         if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
             continue
@@ -506,231 +508,287 @@ def _fill_annex1(document: Document, project: dict[str, Any], temp_dir: Path) ->
         _set_paragraph(name_paragraph, responsible_name, size=9, center=True)
 
 
+def _fit_table_to_page(table, section, proportions=None) -> None:
+    """Fixed grid and cell widths, including physical cells of vertical merges."""
+    width = section.page_width.twips - section.left_margin.twips - section.right_margin.twips
+    original = proportions or [col.width.twips for col in table.columns]
+    widths = [round(width * part / sum(original)) for part in original]
+    widths[-1] += width - sum(widths)
+    table.autofit = False
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    pr = table._tbl.tblPr
+    for name in ("tblpPr", "tblInd"):
+        for node in pr.findall(qn(f"w:{name}")):
+            pr.remove(node)
+    w = pr.find(qn("w:tblW"))
+    w.set(qn("w:type"), "dxa")
+    w.set(qn("w:w"), str(width))
+    for column, twips in zip(table.columns, widths):
+        column.width = Twips(twips)
+    for row in table.rows:
+        offset = row.grid_cols_before
+        for tc in row._tr.tc_lst:
+            span = tc.grid_span
+            tc.width = Twips(sum(widths[offset:offset + span]))
+            offset += span
+        _allow_row_growth(row)
+
+
+def _compact_template_table(table, *, size=10):
+    """Keep the official wording, shading and bold, normalize line spacing."""
+    seen = set()
+    for row in table.rows:
+        for cell in row.cells:
+            if cell._tc in seen:
+                continue
+            seen.add(cell._tc)
+            _set_cell_margins(cell, top=35, bottom=35)
+            for paragraph in cell.paragraphs:
+                fmt = paragraph.paragraph_format
+                fmt.space_before = Pt(0)
+                fmt.space_after = Pt(0)
+                fmt.line_spacing = 1.0
+                fmt.keep_with_next = False
+                fmt.keep_together = False
+                fmt.left_indent = Pt(0)
+                fmt.right_indent = Pt(0)
+                fmt.first_line_indent = Pt(0)
+                for run in paragraph.runs:
+                    run.font.size = Pt(size)
+                    run.font.name = "Arial"
+
+
+def _wrap_long_tokens(value, limit=18):
+    # Discretionary break opportunities only in the generated document.
+    # No character of the submitted data is removed or replaced.
+    return re.sub(r"\S{" + str(limit + 1) + r",}",
+                  lambda m: "\u200b".join(m.group()[i:i+limit] for i in range(0, len(m.group()), limit)),
+                  str(value if value is not None else ""))
+
+
+def _layout_cell(cell, value, *, size=9, center=False, limit=18):
+    _set_cell(cell, _wrap_long_tokens(value, limit), size=size, center=center)
+    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+    for paragraph in cell.paragraphs:
+        # Remove template indentation and spacing that can shrink the text area.
+        paragraph.paragraph_format.left_indent = Pt(0)
+        paragraph.paragraph_format.right_indent = Pt(0)
+        paragraph.paragraph_format.first_line_indent = Pt(0)
+
+
+def _keep_row_intact(row):
+    pr = row._tr.get_or_add_trPr()
+    if pr.find(qn("w:cantSplit")) is None:
+        pr.append(OxmlElement("w:cantSplit"))
+
+
+def _paginate_annex2_schedule(table, schedule):
+    """Repeat the gray instruction cell on continuation pages instead of
+    relying on a vertical merge spanning pages (LibreOffice clips its border).
+    Short schedules keep the original single table and budget.
+    """
+    def estimated_lines(text):
+        return 2 + sum(max(1, (len(line)+39)//40) for line in str(text).splitlines())
+    groups = []
+    start, pressure = 0, 0
+    for week in range(1, 17):
+        lines = estimated_lines(schedule.get(week, ""))
+        if pressure + lines > 70 and week-1 > start:
+            groups.append((start, week-1))
+            start, pressure = week-1, 0
+        pressure += lines
+    groups.append((start, 16))
+    if len(groups) == 1:
+        return
+    original = table._tbl
+    original_rows = list(original.tr_lst)
+    descriptor = deepcopy(original_rows[0].tc_lst[0])
+    for index, (start, end) in enumerate(groups):
+        clone = deepcopy(original)
+        for i, row in reversed(list(enumerate(clone.tr_lst))):
+            if not (start <= i < end or (index == len(groups)-1 and i >= 16)):
+                clone.remove(row)
+        first_row = clone.tr_lst[0]
+        first_row.replace(first_row.tc_lst[0], deepcopy(descriptor))
+        if index:
+            paragraph = OxmlElement("w:p")
+            run = OxmlElement("w:r")
+            br = OxmlElement("w:br")
+            br.set(qn("w:type"), "page")
+            run.append(br)
+            paragraph.append(run)
+            original.addprevious(paragraph)
+        original.addprevious(clone)
+    original.getparent().remove(original)
+
+
+def _annex2_signature_block(document, project, temp_dir):
+    """Only the signature submitted for this person in this project/annex.
+    Never borrow another person's signature or use a later profile signature.
+    """
+    team = _team(project)
+    records = _signature_files(project, 2)
+    heading = document.add_paragraph()
+    heading.paragraph_format.page_break_before = True
+    heading.paragraph_format.keep_with_next = True
+    _set_paragraph(heading, "FIRMAS DEL EQUIPO DEL PROYECTO DE RSU", size=12, bold=True, center=True)
+    heading.paragraph_format.page_break_before = True
+    heading.paragraph_format.keep_with_next = True
+    table = document.add_table(rows=max(1, (len(team)+1)//2), cols=2)
+    _fit_table_to_page(table, document.sections[-1])
+    _remove_table_borders(table)
+    for i, person in enumerate(team):
+        pid = str(person.get("persona_id") or "")
+        matches = [r for r in records if pid and str(r.get("persona_firmante_id") or "") == pid]
+        # _archivos_pdf is queried newest first; retain deterministic order on ties.
+        record = matches[0] if matches else None
+        cell = table.cell(i//2, i%2)
+        _fill_signature_cell(cell, name=str(person.get("nombre_completo") or ""),
+            role=str(person.get("rol") or "").replace("_", " ").upper()+" DEL PROYECTO DE RSU",
+            record=record, temp_dir=temp_dir, key=f"2_{i}")
+        if not cell._tc.xpath(".//w:drawing"):
+            note = cell.add_paragraph("Firma no disponible en el expediente")
+            note.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            for run in note.runs:
+                run.font.size = Pt(8)
+        _set_cell_margins(cell, top=120, bottom=120)
+        for paragraph in cell.paragraphs:
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(0)
+            paragraph.paragraph_format.line_spacing = 1.0
+    for row in table.rows:
+        _keep_row_intact(row)
+
+
 def _fill_annex2(document: Document, project: dict[str, Any], temp_dir: Path) -> None:
     data = _annex(project, 2)
     team = _team(project)
-    first = document.tables[0]
-    second = document.tables[1]
-
-    # El cronograma del formato original es una tabla flotante con posición
-    # absoluta. Se vuelve una tabla en línea y se inicia en una página nueva,
-    # de modo que el crecimiento de las respuestas nunca la superponga.
-    _make_table_inline(second, page_break_before=True)
-
-    # Las plantillas oficiales suelen contener alturas exactas. Se eliminan
-    # únicamente esas restricciones para que el texto extenso fluya sin
-    # superponerse, conservando filas, columnas y bordes originales.
-    for row in first.rows:
-        _allow_row_growth(row)
-    for row in second.rows:
-        _allow_row_growth(row)
-
-    _set_cell(first.cell(0, 1), project.get("titulo") or data.get("titulo"), size=9)
-    _set_cell(first.cell(1, 1), project.get("linea_accion") or data.get("linea_accion"), size=9)
-
-    # Formato oficial solicitado: - Nombre completo - DNI - Cargo.
-    participants = "\n".join(
-        f"- {str(item.get('nombre_completo') or '').strip()} - "
-        f"{str(item.get('dni') or item.get('codigo') or '').strip()} - "
-        f"{str(item.get('rol') or '').replace('_', ' ').title()}"
-        for item in team
-    )
-    _set_cell(
-        first.cell(2, 1),
-        participants,
-        size=_adaptive_text_size(participants, default=7.7, minimum=6.7),
-    )
-
-    values = {
-        4: data.get("resumen") or project.get("resumen"),
-        6: data.get("problematica"),
-        8: data.get("objetivos") or data.get("objetivo"),
-        10: data.get("metodologia"),
-        12: data.get("impacto_social"),
-        14: data.get("impacto_estudiantes"),
-        16: data.get("poblacion_objetivo") or project.get("poblacion_objetivo"),
-    }
+    first, second = document.tables[:2]
+    # The supplied template has a real section break before the schedule.
+    # Keep it and the second section's header/footer; discard only the old
+    # fixed three-signature placeholders and the trailing empty section.
+    body = document.element.body
+    second_section = deepcopy(document.sections[1]._sectPr)
+    for element in list(body)[list(body).index(second._tbl)+1:]:
+        body.remove(element)
+    body.append(second_section)
+    _fit_table_to_page(first, document.sections[0])
+    _fit_table_to_page(second, document.sections[-1])
+    _compact_template_table(first)
+    _compact_template_table(second)
+    # Empty leading paragraph in the source consumes valuable first-page space.
+    for paragraph in list(document.paragraphs):
+        if paragraph._p == first._tbl.getprevious():
+            break
+        if not paragraph.text.strip() and not paragraph._p.xpath(".//w:drawing | ./w:pPr/w:sectPr"):
+            paragraph._p.getparent().remove(paragraph._p)
+        else:
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(3)
+            paragraph.paragraph_format.line_spacing = 1.0
+    second.cell(0, 0).vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+    _layout_cell(first.cell(0, 1), project.get("titulo") or data.get("titulo"))
+    _layout_cell(first.cell(1, 1), project.get("linea_accion") or data.get("linea_accion"))
+    participants = "\n".join(f"- {item.get('nombre_completo') or ''} - {item.get('dni') or item.get('codigo') or ''} - {str(item.get('rol') or '').replace('_',' ').title()}" for item in team)
+    _layout_cell(first.cell(2, 1), participants, size=8.5)
+    values = {4: data.get("resumen") or project.get("resumen"), 6: data.get("problematica"),
+        8: data.get("objetivos") or data.get("objetivo"), 10: data.get("metodologia"),
+        12: data.get("impacto_social"), 14: data.get("impacto_estudiantes"),
+        16: data.get("poblacion_objetivo") or project.get("poblacion_objetivo")}
     for row_index, value in values.items():
-        _set_cell(
-            first.cell(row_index, 0),
-            value,
-            size=_adaptive_text_size(value, default=8.2, minimum=6.8),
-        )
-
+        _layout_cell(first.cell(row_index, 0), value, size=9)
+        # Do not leave a heading alone at the bottom of a page.
+        for paragraph in first.cell(row_index-1, 0).paragraphs:
+            paragraph.paragraph_format.keep_with_next = True
     schedule = _weekly(data.get("cronograma"))
     for week in range(1, 17):
-        activity = schedule.get(week, "")
-        cell = second.cell(week - 1, 1)
-        _set_cell_margins(cell)
-        _append_cell_value(
-            cell,
-            activity,
-            size=_adaptive_text_size(activity, default=7.5, minimum=6.6),
-        )
-
-    budgets = list(data.get("presupuesto") or [])
-    for index in range(4):
-        row_index = 17 + index
-        item = budgets[index] if index < len(budgets) else {}
-        if index == 3 and len(budgets) > 4:
-            extras = budgets[3:]
-            item = {
-                "bien_servicio": "Otros: " + "; ".join(str(x.get("bien_servicio") or "") for x in extras),
-                "unidad_medida": "Varios",
-                "cantidad": sum(int(x.get("cantidad") or 0) for x in extras),
-                "costo_unitario": 0,
-                "_total": sum(float(x.get("cantidad") or 0) * float(x.get("costo_unitario") or 0) for x in extras),
-            }
-        total = item.get("_total")
-        if total is None:
-            total = float(item.get("cantidad") or 0) * float(item.get("costo_unitario") or 0)
-        values_row = (
-            item.get("bien_servicio") or "",
-            item.get("unidad_medida") or "",
-            item.get("cantidad") or "",
-            f"{float(item.get('costo_unitario') or 0):.2f}" if item else "",
-            f"{float(total or 0):.2f}" if item else "",
-        )
-        for col, value in enumerate(values_row, start=1):
-            size = _adaptive_text_size(value, default=7.2, minimum=6.5) if col <= 2 else 7.0
-            _set_cell(second.cell(row_index, col), value, size=size, center=col >= 3)
-
-    # Firmas: se insertan una sola vez dentro de los espacios existentes de la
-    # plantilla. Los tabuladores fijos evitan que las imágenes se desplacen o
-    # aparezcan superpuestas al convertir a PDF.
-    signers = _team_signers(project)
-    signature_files = _signature_files(project, 2)
-    used_signatures: set[str] = set()
-
-    top_signature_paragraph = document.paragraphs[6] if len(document.paragraphs) > 6 else None
-    if top_signature_paragraph is not None:
-        _clear_paragraph(top_signature_paragraph)
-        top_signature_paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        fmt = top_signature_paragraph.paragraph_format
-        fmt.left_indent = Cm(2.0)
-        fmt.space_before = Pt(0)
-        fmt.space_after = Pt(0)
-        fmt.tab_stops.add_tab_stop(Cm(11.1), WD_TAB_ALIGNMENT.LEFT)
-        for index in range(2):
-            signer = signers[index] if index < len(signers) else {}
-            record = _select_signature(
-                signature_files,
-                used_signatures,
-                person_id=str(signer.get("person_id") or "") or None,
-                keywords=signer.get("keywords") or [],
-            )
-            if record:
-                used_signatures.add(str(record.get("workflow_file_id") or ""))
-                prepared = _prepare_signature_image(str(record.get("archivo_url") or ""), temp_dir, f"2_top_{index}")
-                if prepared:
-                    top_signature_paragraph.add_run().add_picture(str(prepared), width=Cm(3.0))
-            if index == 0:
-                top_signature_paragraph.add_run("\t")
-        top_signature_paragraph.add_run(
-            "\n…………………….………………………………\t………………….…………………………………."
-        )
-
-    top_names = [str(item.get("name") or "") for item in signers[:2]]
-    while len(top_names) < 2:
-        top_names.append("")
-    top_name_paragraph = next(
-        (paragraph for paragraph in document.paragraphs if "Nombres y Apellidos" in paragraph.text and "\t" in paragraph.text),
-        None,
-    )
-    if top_name_paragraph is not None:
-        _clear_paragraph(top_name_paragraph)
-        top_name_paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        top_name_paragraph.paragraph_format.left_indent = Cm(2.0)
-        top_name_paragraph.paragraph_format.tab_stops.add_tab_stop(Cm(11.1), WD_TAB_ALIGNMENT.LEFT)
-        run = top_name_paragraph.add_run(f"{top_names[0]}\t{top_names[1]}")
-        run.font.size = Pt(8)
+        cell = second.cell(week-1, 1)
+        _layout_cell(cell, "", size=9)
+        paragraph = cell.paragraphs[0]
+        run = paragraph.add_run(f"Semana {week}:")
+        run.bold = True
         run.font.name = "Arial"
-
-    third_signature_paragraph = document.paragraphs[11] if len(document.paragraphs) > 11 else None
-    if third_signature_paragraph is not None:
-        _clear_paragraph(third_signature_paragraph)
-        third_signature_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        third_signer = signers[2] if len(signers) > 2 else {}
-        third_record = _select_signature(
-            signature_files,
-            used_signatures,
-            person_id=str(third_signer.get("person_id") or "") or None,
-            keywords=third_signer.get("keywords") or [],
-        )
-        if third_record:
-            prepared = _prepare_signature_image(str(third_record.get("archivo_url") or ""), temp_dir, "2_third")
-            if prepared:
-                third_signature_paragraph.add_run().add_picture(str(prepared), width=Cm(3.0))
-                third_signature_paragraph.add_run("\n")
-        third_signature_paragraph.add_run("………………………………………………………….")
-
-    third_name_paragraph = next((p for p in document.paragraphs if p.text.strip() == "Nombre y Apellido"), None)
-    if third_name_paragraph is not None:
-        _set_paragraph(
-            third_name_paragraph,
-            str(signers[2].get("name") or "") if len(signers) > 2 else "",
-            size=8,
-            center=True,
-        )
-
-    # Mantiene todo el bloque de firmas unido en una página propia. Sin esta
-    # regla Word puede dejar las líneas y nombres al pie de una página y mover
-    # los cargos a la siguiente.
-    if len(document.paragraphs) > 6:
-        document.paragraphs[6].paragraph_format.page_break_before = True
-    for paragraph_index in range(6, min(13, len(document.paragraphs))):
-        document.paragraphs[paragraph_index].paragraph_format.keep_with_next = True
-        document.paragraphs[paragraph_index].paragraph_format.keep_together = True
-    if len(document.paragraphs) > 13:
-        document.paragraphs[13].paragraph_format.keep_together = True
-    for paragraph_index in (9, 10, 14, 15):
-        if paragraph_index < len(document.paragraphs):
-            blank = document.paragraphs[paragraph_index]
-            _clear_paragraph(blank)
-            blank.paragraph_format.space_before = Pt(0)
-            blank.paragraph_format.space_after = Pt(0)
-            blank.paragraph_format.line_spacing = 1.0
+        run.font.size = Pt(10)
+        run = paragraph.add_run("\n" + _wrap_long_tokens(schedule.get(week, "")))
+        run.font.name = "Arial"
+        run.font.size = Pt(9)
+        if len(schedule.get(week, "")) < 1200:
+            _keep_row_intact(second.rows[week-1])
+    # Budget retains the official five columns and final total row; add rows
+    # rather than combining expenses or writing into the merged total cell.
+    budgets = list(data.get("presupuesto") or [])
+    if not budgets:
+        for row in list(second.rows)[16:]:
+            second._tbl.remove(row._tr)
+    else:
+        # Template contains 3 entry rows followed by a merged total row.
+        total_row = second.rows[20]._tr
+        for _ in range(max(0, len(budgets)-3)):
+            total_row.addprevious(deepcopy(second.rows[17]._tr))
+        for row in list(second.rows)[17+len(budgets):-1]:
+            second._tbl.remove(row._tr)
+        grand_total = 0.0
+        for index, item in enumerate(budgets, 17):
+            quantity = float(item.get("cantidad") or 0)
+            unit = float(item.get("costo_unitario") or 0)
+            total = quantity*unit
+            grand_total += total
+            for col, value in enumerate((item.get("bien_servicio"), item.get("unidad_medida"), item.get("cantidad"), f"{unit:.2f}", f"{total:.2f}"), 1):
+                _layout_cell(second.cell(index, col), value, size=8, center=col>=3, limit=8)
+        _layout_cell(second.rows[-1].cells[1], "TOTAL (S/)", size=9, center=True)
+        _layout_cell(second.rows[-1].cells[5], f"{grand_total:.2f}", size=9, center=True, limit=9)
+    _paginate_annex2_schedule(second, schedule)
+    _annex2_signature_block(document, project, temp_dir)
 
 
 def _fill_annex3(document: Document, project: dict[str, Any], temp_dir: Path) -> None:
     table = document.tables[0]
     _set_minimum_table_font(table, 8.5)
-    _set_cell(table.cell(0, 2), project.get("titulo"), size=10)
-    _set_cell(table.cell(1, 2), project.get("linea_accion"), size=10)
+    # Landscape format; give names, schools and email more usable space.
+    _fit_table_to_page(table, document.sections[0], [4, 23, 13, 19, 20, 9, 16])
+    _compact_template_table(table, size=10)
+    for paragraph in list(document.paragraphs):
+        if not paragraph.text.strip() and not paragraph._p.xpath(".//w:drawing | ./w:pPr/w:sectPr"):
+            paragraph._p.getparent().remove(paragraph._p)
+        else:
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(3)
+            paragraph.paragraph_format.line_spacing = 1.0
+    _layout_cell(table.cell(0, 2), project.get("titulo"), size=10)
+    _layout_cell(table.cell(1, 2), project.get("linea_accion"), size=10)
     team = _team(project)
-
-    # Distribuye el equipo entre las cuatro filas oficiales sin crear filas ni
-    # alterar la tabla. Esto mantiene una letra más grande y uniforme.
-    groups: list[list[dict[str, Any]]] = []
-    base, extra = divmod(len(team), 4)
-    offset = 0
-    for slot in range(4):
-        count = base + (1 if slot < extra else 0)
-        groups.append(team[offset:offset + count])
-        offset += count
-
-    running_number = 1
-    for slot, members in enumerate(groups):
-        row_index = 4 + slot
-        _allow_row_growth(table.rows[row_index])
-        if not members:
-            for col in range(7):
-                _set_cell(table.cell(row_index, col), "", size=8.0, center=True)
-            continue
-        numbers = list(range(running_number, running_number + len(members)))
-        running_number += len(members)
-        values = [
-            "\n".join(str(number) for number in numbers),
-            "\n".join(str(item.get("nombre_completo") or "") for item in members),
-            "\n".join(str(item.get("codigo") or item.get("dni") or "") for item in members),
-            "\n".join(str(item.get("escuela") or "") for item in members),
-            "\n".join(str(item.get("correo") or "") for item in members),
-            "\n".join(str(item.get("telefono") or "") for item in members),
-            "\n".join(str(item.get("rol") or "").replace("_", " ").title() for item in members),
-        ]
-        size = 8.0 if len(members) == 1 else 7.3
+    for _ in range(max(0, len(team)-4)):
+        _clone_row(table, 4)
+    for row in list(table.rows)[4+max(1,len(team)):]:
+        table._tbl.remove(row._tr)
+    # Repeat the institutional table headings on continuation pages.
+    for row in table.rows[:4]:
+        pr = row._tr.get_or_add_trPr()
+        if pr.find(qn("w:tblHeader")) is None:
+            pr.append(OxmlElement("w:tblHeader"))
+    for i, item in enumerate(team or [{}], 1):
+        row = table.rows[i+3]
+        _keep_row_intact(row)
+        values = [i if team else "", item.get("nombre_completo"), item.get("codigo") or item.get("dni"),
+            item.get("escuela"), item.get("correo"), item.get("telefono"),
+            str(item.get("rol") or "").replace("_", " ").title()]
         for col, value in enumerate(values):
-            _set_cell(table.cell(row_index, col), value, size=size, center=col in {0, 2, 5, 6})
+            cell = row.cells[col]
+            _layout_cell(cell, value, size=9, center=col in {0,2,5,6}, limit=16 if col==4 else 18)
+            # Explicit full borders, including separators between all people.
+            pr = cell._tc.get_or_add_tcPr()
+            borders = pr.find(qn("w:tcBorders"))
+            if borders is None:
+                borders = OxmlElement("w:tcBorders")
+                pr.append(borders)
+            for edge in ("top", "bottom", "left", "right"):
+                node = borders.find(qn("w:"+edge))
+                if node is None:
+                    node = OxmlElement("w:"+edge)
+                    borders.append(node)
+                node.set(qn("w:val"), "single")
+                node.set(qn("w:sz"), "4")
+                node.set(qn("w:color"), "000000")
 
 
 def _fill_annex4(document: Document, project: dict[str, Any], temp_dir: Path) -> None:
