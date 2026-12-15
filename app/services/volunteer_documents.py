@@ -173,6 +173,19 @@ def generate_annex1_pdf(
     return persist(output)
 
 
+def _volunteer_schedule_table(content, st):
+    slots = content.get('horario') or []
+    if not slots:
+        return []
+    rows = [["Fecha", "Inicio", "Término", "Duración"]]
+    for x in slots:
+        a,b = x['hora_inicio'], x['hora_fin']
+        duration = (int(b[:2])*60+int(b[3:]))-(int(a[:2])*60+int(a[3:]))
+        rows.append([_cell(x['fecha'],st['small']),_cell(a,st['small']),_cell(b,st['small']),_cell(f'{duration//60} h {duration%60} min',st['small'])])
+    rows.append(["TOTAL", "", "", "16 h"])
+    return [Paragraph('HORARIO DE VOLUNTARIADO (mínimo 3 horas por día)',st['subtitle']), _grid(rows,[5.5*cm,4*cm,4*cm,4.6*cm],header_rows=1)]
+
+
 def generate_annex11_pdf(
     output: Path,
     *,
@@ -204,7 +217,7 @@ def generate_annex11_pdf(
         Paragraph("5. MIEMBROS DEL VOLUNTARIADO", st["subtitle"]),
     ])
     member_rows: list[list[Any]] = [["Nombres y apellidos", "Código de estudiante", "Teléfono", "E-mail"]]
-    for member in members or [{}]:
+    for member in members or ([{"nombre_completo":"Inscripciones individuales después de la aprobación"}] if content.get("horario") else [{}]):
         member_rows.append([
             _cell(member.get("nombre_completo"), st["small"]),
             _cell(member.get("codigo_estudiante") or member.get("dni"), st["small"]),
@@ -228,6 +241,7 @@ def generate_annex11_pdf(
         _grid([[_cell(content.get("objetivo"), st["body"])]], [18.1 * cm]),
         Paragraph("9. ACTIVIDADES DE VOLUNTARIADO", st["subtitle"]),
         _grid([[_cell(content.get("actividades"), st["body"])]], [18.1 * cm]),
+        *_volunteer_schedule_table(content, st),
         Spacer(1, 18),
         _signature_table(st, signature_path, responsible.get("nombre_completo") or "Responsable", "Responsable del voluntariado"),
     ])
@@ -384,6 +398,7 @@ def generate_annex13_pdf(
         week_rows.append([_cell(index, st["center"]), _cell(moment, st["small"]), _cell(week.get("descripcion"), st["small"])])
     story.extend([
         _grid(week_rows, [2.0 * cm, 4.2 * cm, 11.9 * cm], header_rows=1),
+        *_volunteer_schedule_table(content, st),
         Paragraph("7. EVIDENCIAS DE LAS ACTIVIDADES REALIZADAS", st["subtitle"]),
         Paragraph(content.get("evidencias_descripcion") or "Las evidencias se adjuntan al expediente digital.", st["body"]),
         Spacer(1, 18),
@@ -410,7 +425,7 @@ def generate_volunteer_memorandum_pdf(
     final: bool,
 ) -> Path:
     st = _styles()
-    status_text = "aprobación final y habilitación para certificación" if final else "aprobación del plan e inicio de ejecución"
+    status_text = "aprobación final y habilitación para certificación" if final else "aprobación del plan y habilitación de inscripciones"
     body = (
         f"Me dirijo a usted para comunicar que el voluntariado «{project.get('titulo') or ''}» ha obtenido la {status_text}. "
         "La evaluación y los documentos que sustentan esta decisión se encuentran registrados en el expediente digital de RSU."

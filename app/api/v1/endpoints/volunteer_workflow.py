@@ -48,6 +48,32 @@ class VolunteerMemberIn(BaseModel):
     firma: EncodedFileIn | None = None
 
 
+class VolunteerSessionIn(BaseModel):
+    fecha: date
+    hora_inicio: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    hora_fin: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def validate_volunteer_schedule(sessions, start, end):
+    daily = {}
+    previous = None
+    for slot in sorted(sessions, key=lambda x: (x.fecha, x.hora_inicio)):
+        def minutes(t):
+            h, m = map(int, t.split(':'))
+            return h * 60 + m
+        a, b = minutes(slot.hora_inicio), minutes(slot.hora_fin)
+        if not start <= slot.fecha <= end or b <= a:
+            raise ValueError('Horario: fecha fuera del plan o turno inválido.')
+        if previous and previous[0] == slot.fecha and a < previous[1]:
+            raise ValueError('Horario: los turnos no pueden superponerse.')
+        previous = (slot.fecha, b)
+        daily[slot.fecha] = daily.get(slot.fecha, 0) + b - a
+    if any(v < 180 for v in daily.values()):
+        raise ValueError('Horario: mínimo 3 horas por cada día de voluntariado.')
+    if sum(daily.values()) != 960:
+        raise ValueError('Horario: el voluntariado debe acumular exactamente 16 horas.')
+
+
 class VolunteerCreateIn(BaseModel):
     titulo: str = Field(min_length=3, max_length=255)
     linea_accion_id: str
@@ -62,13 +88,17 @@ class VolunteerCreateIn(BaseModel):
     necesidades: str = Field(min_length=5)
     objetivo: str = Field(min_length=5)
     actividades: str = Field(min_length=10)
-    colaboradores: list[VolunteerMemberIn] = Field(min_length=1)
+    colaboradores: list[VolunteerMemberIn] = Field(default_factory=list)
+    horario: list[VolunteerSessionIn] = Field(default_factory=list, max_length=64)
     firma_responsable: EncodedFileIn | None = None
 
     @model_validator(mode="after")
     def validate_dates_and_members(self):
         if self.fecha_fin < self.fecha_inicio:
             raise ValueError("La fecha de término no puede ser anterior a la fecha de inicio.")
+        if self.horario:
+            validate_volunteer_schedule(self.horario, self.fecha_inicio, self.fecha_fin)
+            self.horario.sort(key=lambda x: (x.fecha,x.hora_inicio))
         ids = [item.persona_id for item in self.colaboradores]
         if len(ids) != len(set(ids)):
             raise ValueError("No se permiten colaboradores duplicados.")
@@ -116,6 +146,7 @@ class VolunteerClosureIn(BaseModel):
     beneficiario_facultad: str | None = None
     beneficiario_escuela: str | None = None
     semanas: list[VolunteerWeekIn] = Field(default_factory=list)
+    horario: list[VolunteerSessionIn] = Field(default_factory=list, max_length=64)
     evidencias_descripcion: str = Field(min_length=3)
     evidencias: list[EncodedFileIn] = Field(default_factory=list)
     firma_responsable: EncodedFileIn | None = None
@@ -131,7 +162,7 @@ class VolunteerClosureIn(BaseModel):
 
 class VolunteerCertificateIn(BaseModel):
     fecha_emision: date | None = None
-    horas_certificadas: int = Field(default=1, ge=1, le=5000)
+    horas_certificadas: int = Field(default=16, ge=1, le=5000)
 
 
 def _root() -> Path:
@@ -564,6 +595,25 @@ def _current_submission(project_id: str, annex: int) -> dict[str, Any] | None:
     return row
 
 
+def _new_flow(project_id: str) -> bool:
+    return bool(((_current_submission(project_id, 11) or {}).get('contenido') or {}).get('inscripcion_posterior'))
+
+
+def _enrollment_open(project):
+    return project.get('estado_flujo') == 'voluntariado_memorandum_inicial'
+
+
+def _check_self_enrollment(project, person_id, user, already_member):
+    if str(user.rol_sistema or "").lower() == "vicepresidente_academico":
+        raise HTTPException(403, "Esta cuenta no está habilitada para inscribirse.")
+    if not _enrollment_open(project):
+        raise HTTPException(409, 'Las inscripciones solo están abiertas después de la aprobación y antes de iniciar la ejecución.')
+    if str(person_id) != str(user.persona_id):
+        raise HTTPException(403, 'Solo puedes presentar tu propia ficha de inscripción.')
+    if already_member:
+        raise HTTPException(409, 'Ya participas en este voluntariado.')
+
+
 def _insert_submission(cur, project_id: str, annex: int, person_id: str, content: dict[str, Any], revision: int) -> str:
     submission_id = str(uuid4())
     cur.execute("UPDATE rsu_annex_submission SET es_actual=0 WHERE proyecto_id=%s AND anexo_numero=%s", (project_id, annex))
@@ -636,6 +686,15 @@ def _store_responsible_signature(project_id: str, item: EncodedFileIn | None, pe
 
 
 def _assign_reviewers(cur, project_id: str, annex: int, revision: int, *, external: bool = False) -> None:
+    if annex == 11:
+        director = _authority('director_rsu')
+        if not director:
+            raise HTTPException(400, 'Debe existir una Dirección de RSU activa.')
+        cur.execute("""INSERT INTO rsu_project_review_assignment
+            (assignment_id,proyecto_id,anexo_numero,revision,rol_revisor,revisor_persona_id,facultad,estado,activo)
+            VALUES (%s,%s,11,%s,'director_rsu',%s,NULL,'pendiente',1)""",
+            (str(uuid4()), project_id, revision, director['persona_id']))
+        return
     responsible = _responsible(project_id)
     admin = _authority("administrador_rsu") or _authority("director_rsu")
     director = None if external else _authority("director_facultad", str(responsible.get("facultad") or ""))
@@ -660,6 +719,8 @@ def _assign_reviewers(cur, project_id: str, annex: int, revision: int, *, extern
 
 def _assignment(project_id: str, annex: int, user: AuthUser) -> dict[str, Any] | None:
     role = str(user.rol_sistema or "").lower()
+    if annex == 11 and role != 'director_rsu':
+        return None
     return fetch_one(
         """SELECT * FROM rsu_project_review_assignment
            WHERE proyecto_id=%s AND anexo_numero=%s AND activo=1 AND estado='pendiente'
@@ -782,9 +843,16 @@ def _payload(project_id: str, user: AuthUser) -> dict[str, Any]:
         (project_id, user.persona_id),
     )
     a1, a11, a13 = (_current_submission(project_id, n) for n in (1, 11, 13))
-    can_initial = bool(_assignment(project_id, 12, user))
+    initial_annex = 11 if _new_flow(project_id) else 12
+    can_initial = bool(_assignment(project_id, initial_annex, user)) or (initial_annex == 11 and _can_retry_initial_memo(project, user))
     can_final = bool(_assignment(project_id, 13, user))
+    own_registration = next((x for x in members if str(x['persona_id']) == str(user.persona_id) and x.get('estado_anexo12') == 'completado'), None)
+
     completed = sum(1 for item in members if item.get("estado_anexo12") == "completado")
+    full_access = str(user.rol_sistema).lower() in {'administrador_rsu','director_rsu'} or str(responsible['persona_id']) == str(user.persona_id)
+    if initial_annex == 11 and not full_access:
+        members = [x if str(x['persona_id']) == str(user.persona_id) else {k: x.get(k) for k in ('persona_id','nombre_completo','tipo_persona','estado_anexo12')} for x in members]
+        bundle = {'cantidad_fichas': 1} if own_registration else None
     return {
         "proyecto": project,
         "responsable": responsible,
@@ -792,10 +860,12 @@ def _payload(project_id: str, user: AuthUser) -> dict[str, Any]:
         "anexo_1": a1,
         "anexo_11": a11,
         "anexo_13": a13,
-        "anexo_12_consolidado": bundle,
+        "anexo_12_consolidado": bundle or ({"cantidad_fichas": completed} if completed and initial_annex == 11 and full_access else None),
+        "mi_anexo12": bool(own_registration),
         "fichas_completadas": completed,
         "fichas_total": len(members),
-        "evaluaciones_iniciales": _reviews(project_id, 12),
+        "evaluaciones_iniciales": _reviews(project_id, initial_annex),
+        "inscripcion_posterior": initial_annex == 11,
         "evaluaciones_finales": _reviews(project_id, 13),
         "memorandums": memos,
         "certificados": certificates,
@@ -933,7 +1003,7 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
                EXISTS (
                    SELECT 1 FROM rsu_project_review_assignment rai
                    WHERE rai.proyecto_id=p.proyecto_id AND rai.revisor_persona_id=%s
-                     AND rai.anexo_numero=12 AND rai.estado='pendiente' AND rai.activo=1
+                     AND rai.anexo_numero IN (11,12) AND rai.estado='pendiente' AND rai.activo=1
                ) AS puede_evaluar_inicial,
                EXISTS (
                    SELECT 1 FROM rsu_project_review_assignment raf
@@ -971,20 +1041,53 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
     return rows
 
 
+@router.get('/mi-ficha-datos')
+def my_volunteer_registration_data(user: AuthUser = Depends(get_current_user)):
+    return _resolved_volunteer_personal_data(_person(user.persona_id), {})
+
+
+@router.get('/inscripciones-disponibles')
+def available_volunteer_enrollments(user: AuthUser = Depends(get_current_user)):
+    if str(user.rol_sistema or "").lower() == "vicepresidente_academico":
+        return []
+    rows = fetch_all("""SELECT p.proyecto_id,p.titulo,p.fecha_inicio,p.fecha_fin,p.lugar_ejecucion,
+       a.contenido_json, CONCAT(pe.nombres,' ',pe.apellidos) AS responsable
+       FROM proyecto p JOIN rsu_volunteer_workflow w ON w.proyecto_id=p.proyecto_id
+       JOIN rsu_annex_submission a ON a.proyecto_id=p.proyecto_id AND a.anexo_numero=11 AND a.es_actual=1
+       JOIN rol_proyecto rp ON rp.proyecto_id=p.proyecto_id AND rp.activo=1
+       JOIN catalogo_rol cr ON cr.rol_id=rp.rol_id AND LOWER(cr.nombre)='responsable'
+       JOIN persona pe ON pe.persona_id=rp.persona_id
+       WHERE w.estado_flujo='voluntariado_memorandum_inicial'
+       AND NOT EXISTS (SELECT 1 FROM rol_proyecto own WHERE own.proyecto_id=p.proyecto_id AND own.persona_id=%s AND own.activo=1)
+       ORDER BY p.fecha_inicio,p.titulo""", (user.persona_id,))
+    result = []
+    for row in rows:
+        plan = _json(row.pop('contenido_json',None))
+        if plan.get('inscripcion_posterior'):
+            row['horario'] = plan['horario']
+            row['objetivo'] = plan.get('objetivo')
+            result.append(row)
+    return result
+
+
 @router.post("")
 @worker_endpoint
 async def create_volunteer(data: VolunteerCreateIn, user: AuthUser = Depends(get_current_user)):
     if str(user.rol_sistema or "").lower() == "vicepresidente_academico":
         raise HTTPException(status_code=403, detail="La Vicepresidencia Académica no registra voluntariados.")
+    if not data.horario:
+        raise HTTPException(400,'Registra el horario de 16 horas antes de presentar el plan.')
     call_id = ensure_annual_volunteer_call(date.today().year)
     call = fetch_one("SELECT * FROM convocatoria WHERE convocatoria_id=%s", (call_id,))
     if not call:
         raise HTTPException(status_code=500, detail="No se pudo resolver la convocatoria anual.")
     responsible = _person(user.persona_id)
-    if not _authority("director_facultad", str(responsible.get("facultad") or "")):
-        raise HTTPException(status_code=400, detail="La facultad del responsable debe tener un Director de Facultad activo.")
-    if not _authority("administrador_rsu") and not _authority("director_rsu"):
-        raise HTTPException(status_code=400, detail="Debe existir un administrador RSU activo.")
+    if not _authority('director_rsu'):
+        raise HTTPException(400, 'Debe existir una Dirección de RSU activa.')
+    if not data.firma_responsable:
+        raise HTTPException(400, "Adjunta la firma del responsable para presentar los Anexos 1 y 11.")
+    if data.colaboradores:
+        raise HTTPException(400, 'Los voluntarios se inscriben individualmente después de la aprobación del plan.')
     collaborator_ids = [item.persona_id for item in data.colaboradores]
     if user.persona_id in collaborator_ids:
         raise HTTPException(status_code=400, detail="El responsable no puede registrarse también como colaborador.")
@@ -1000,6 +1103,8 @@ async def create_volunteer(data: VolunteerCreateIn, user: AuthUser = Depends(get
         "necesidades": data.necesidades,
         "objetivo": data.objetivo,
         "actividades": data.actividades,
+        "horario": [x.model_dump(mode="json") for x in data.horario],
+        "inscripcion_posterior": True,
     }
     signature_path = None
     with get_connection() as conn:
@@ -1012,13 +1117,13 @@ async def create_volunteer(data: VolunteerCreateIn, user: AuthUser = Depends(get
                     financiado,estado_id,lugar_ejecucion,poblacion_objetivo,resumen,fecha_inicio,fecha_fin,fecha_presentacion)
                    VALUES (%s,%s,%s,%s,%s,'responsable',0,%s,%s,%s,%s,%s,%s,NOW())""",
                 (project_id, call_id, call["periodo_academico_id"], data.linea_accion_id, data.titulo,
-                 _state_id("voluntariado_pendiente_fichas"), data.beneficiario_institucion,
+                 _state_id("voluntariado_en_evaluacion_inicial"), data.beneficiario_institucion,
                  data.beneficiario_institucion, data.objetivo, data.fecha_inicio, data.fecha_fin),
             )
             cur.execute(
                 """INSERT INTO rsu_volunteer_workflow
-                   (proyecto_id,estado_flujo,etapa_actual,revision_inicial,revision_final)
-                   VALUES (%s,'voluntariado_pendiente_fichas','preparacion',1,1)""",
+                   (proyecto_id,estado_flujo,etapa_actual,revision_inicial,revision_final,fecha_presentacion_inicial)
+                   VALUES (%s,'voluntariado_en_evaluacion_inicial','evaluacion_inicial',1,1,NOW())""",
                 (project_id,),
             )
             cur.execute(
@@ -1037,24 +1142,14 @@ async def create_volunteer(data: VolunteerCreateIn, user: AuthUser = Depends(get
             _insert_submission(cur, project_id, 1, user.persona_id, annex1, 1)
             _insert_submission(cur, project_id, 11, user.persona_id, annex11, 1)
             _store_plan_signatures(cur, project_id, data, user.persona_id)
+            _assign_reviewers(cur, project_id, 11, 1)
             conn.commit()
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             cur.close()
-    collaborator_users = []
-    for person_id in collaborator_ids:
-        account = fetch_one("SELECT usuario_id FROM usuario WHERE persona_id=%s AND activo=1 LIMIT 1", (person_id,))
-        if account:
-            collaborator_users.append(str(account["usuario_id"]))
-    await notify_users(
-        collaborator_users, notification_type="voluntariado_ficha_pendiente", title="Ficha de voluntariado pendiente",
-        message=f"Completa tu Anexo 12 para el voluntariado «{data.titulo}».", module="Voluntariado",
-        priority="alta", entity_type="voluntariado", entity_id=project_id, project_id=project_id, annex_number=12,
-        data={"proyecto_id": project_id, "pantalla": "voluntariado_anexo_12"},
-        event_key=f"voluntariado:{project_id}:ficha:pendiente", generated_by=user.nombre_completo, important=True,
-    )
+    await _notify_initial_submission(project_id, 1, user.nombre_completo)
     return _payload(project_id, user)
 
 
@@ -1066,6 +1161,84 @@ def volunteer_detail(project_id: str, user: AuthUser = Depends(get_current_user)
 @router.put("/{project_id}/plan")
 @worker_endpoint
 async def update_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: AuthUser = Depends(get_current_user)):
+    project = _assert_owner(project_id, user)
+    if not _new_flow(project_id):
+        return await _update_legacy_volunteer_plan(project_id,data,user)
+    if not data.horario:
+        raise HTTPException(400,'Registra el horario de 16 horas.')
+    if data.colaboradores:
+        raise HTTPException(400,'Los participantes se inscriben después de la aprobación.')
+    plan = (_current_submission(project_id, 11) or {}).get("contenido") or {}
+    ensure_registered(data, {**{key: project.get(key) for key in ("titulo", "linea_accion_id", "fecha_inicio", "fecha_fin")}, "beneficiario_institucion": plan.get("beneficiario_institucion")})
+    if project["estado_flujo"] not in {"voluntariado_pendiente_fichas", "voluntariado_observado_inicial"}:
+        raise HTTPException(status_code=400, detail="El plan no puede modificarse en la etapa actual.")
+    current_ids = {str(item["persona_id"]) for item in _members(project_id)}
+    new_ids = current_ids
+    if data.colaboradores and {str(item.persona_id) for item in data.colaboradores} != current_ids:
+        raise HTTPException(400, 'No se puede añadir ni retirar integrantes desde el plan.')
+    if user.persona_id in new_ids:
+        raise HTTPException(status_code=400, detail="El responsable no puede registrarse también como colaborador.")
+    for person_id in new_ids:
+        _collaborator(person_id)
+    revision = int(project.get("revision_inicial") or 1) + (1 if project["estado_flujo"] == "voluntariado_observado_inicial" else 0)
+    responsible = _person(user.persona_id)
+    annex1, resolved_address, store_address = _annex1_personal_data(responsible, data, user)
+    annex11 = {key: getattr(data, key) for key in ("beneficiario_institucion", "beneficiario_facultad", "beneficiario_escuela", "problemas", "necesidades", "objetivo", "actividades")}
+    annex11["horario"] = [x.model_dump(mode="json") for x in data.horario]
+    annex11["inscripcion_posterior"] = True
+    with get_connection() as conn:
+        cur = conn.cursor()
+        try:
+            _store_missing_personal_address(cur, user.persona_id, resolved_address, store_address)
+            for removed in current_ids - new_ids:
+                cur.execute("UPDATE rol_proyecto SET activo=0 WHERE proyecto_id=%s AND persona_id=%s", (project_id, removed))
+            for added in new_ids - current_ids:
+                existing_role = fetch_one(
+                    "SELECT rol_proyecto_id FROM rol_proyecto WHERE proyecto_id=%s AND persona_id=%s LIMIT 1",
+                    (project_id, added),
+                )
+                if existing_role:
+                    cur.execute(
+                        "UPDATE rol_proyecto SET rol_id=%s,activo=1,fecha_asignacion=CURDATE() WHERE rol_proyecto_id=%s",
+                        (_role_id("voluntario"), existing_role["rol_proyecto_id"]),
+                    )
+                else:
+                    cur.execute(
+                        """INSERT INTO rol_proyecto
+                           (rol_proyecto_id,persona_id,proyecto_id,rol_id,horas_acumuladas,fecha_asignacion,activo)
+                           VALUES (%s,%s,%s,%s,0,CURDATE(),1)""",
+                        (str(uuid4()), added, project_id, _role_id("voluntario")),
+                    )
+            cur.execute(
+                """UPDATE proyecto SET linea_accion_id=%s,titulo=%s,lugar_ejecucion=%s,poblacion_objetivo=%s,
+                   resumen=%s,fecha_inicio=%s,fecha_fin=%s,estado_id=%s WHERE proyecto_id=%s""",
+                (data.linea_accion_id, data.titulo, data.beneficiario_institucion, data.beneficiario_institucion,
+                 data.objetivo, data.fecha_inicio, data.fecha_fin, _state_id("voluntariado_en_evaluacion_inicial"), project_id),
+            )
+            _insert_submission(cur, project_id, 1, user.persona_id, annex1, revision)
+            _insert_submission(cur, project_id, 11, user.persona_id, annex11, revision)
+            _store_plan_signatures(cur, project_id, data, user.persona_id)
+            cur.execute(
+                """UPDATE rsu_volunteer_workflow SET estado_flujo='voluntariado_en_evaluacion_inicial',etapa_actual='evaluacion_inicial',
+                   revision_inicial=%s,fecha_presentacion_inicial=NOW(),fecha_limite_subsanacion=NULL WHERE proyecto_id=%s""",
+                (revision, project_id),
+            )
+            cur.execute("UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s AND anexo_numero IN (11,12)", (project_id,))
+            _assign_reviewers(cur, project_id, 11, revision)
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            cur.close()
+    auto_revision = revision
+    await _notify_initial_submission(project_id, revision, user.nombre_completo)
+    result = _payload(project_id, user)
+    result['envio_automatico'] = auto_revision is not None
+    return result
+
+
+async def _update_legacy_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: AuthUser):
     project = _assert_owner(project_id, user)
     plan = (_current_submission(project_id, 11) or {}).get("contenido") or {}
     ensure_registered(data, {**{key: project.get(key) for key in ("titulo", "linea_accion_id", "fecha_inicio", "fecha_fin")}, "beneficiario_institucion": plan.get("beneficiario_institucion")})
@@ -1154,10 +1327,21 @@ async def update_volunteer_plan(project_id: str, data: VolunteerCreateIn, user: 
 @router.put("/{project_id}/anexo-12")
 @worker_endpoint
 async def save_registration(project_id: str, data: VolunteerRegistrationIn, user: AuthUser = Depends(get_current_user)):
-    project = _assert_access(project_id, user)
-    if project["estado_flujo"] not in {"voluntariado_pendiente_fichas", "voluntariado_observado_inicial"}:
-        raise HTTPException(status_code=400, detail="El Anexo 12 no puede modificarse en la etapa actual.")
-    _can_write_registration(project_id, data.persona_id, user)
+    project = _project_row(project_id)
+    new_flow = _new_flow(project_id)
+    if new_flow:
+        existing_member = fetch_one("""SELECT cr.nombre AS rol,vr.estado FROM rol_proyecto rp JOIN catalogo_rol cr ON cr.rol_id=rp.rol_id
+            LEFT JOIN rsu_volunteer_registration vr ON vr.proyecto_id=rp.proyecto_id AND vr.persona_id=rp.persona_id AND vr.es_actual=1
+            WHERE rp.proyecto_id=%s AND rp.persona_id=%s AND rp.activo=1 LIMIT 1""", (project_id,user.persona_id))
+        _check_self_enrollment(project, data.persona_id, user, bool(existing_member and (str(existing_member["rol"]).lower() != "voluntario" or existing_member.get("estado") == "completado")))
+        _collaborator(user.persona_id)
+    else:
+        _assert_access(project_id, user)
+        if project['estado_flujo'] not in {'voluntariado_pendiente_fichas','voluntariado_observado_inicial'}:
+            raise HTTPException(400, 'El Anexo 12 no puede modificarse en la etapa actual.')
+        _can_write_registration(project_id, data.persona_id, user)
+    if data.firma.person_id and str(data.firma.person_id) != str(data.persona_id):
+        raise HTTPException(400, "La firma no corresponde a la persona de la ficha.")
     volunteer_person = _person(data.persona_id)
     volunteer_data = _resolved_volunteer_personal_data(volunteer_person, dict(data.voluntario))
     required = ["nombres", "apellidos", "direccion", "distrito", "provincia", "departamento", "telefono", "email"]
@@ -1174,7 +1358,7 @@ async def save_registration(project_id: str, data: VolunteerRegistrationIn, user
     fingerprint = _save_encoded_file(project_id, data.huella, data.persona_id, "huella_anexo12", f"anexo12/{data.persona_id}")
     responsible = _responsible(project_id)
     responsible_signature = _signature_path(project_id, str(responsible["persona_id"]))
-    output = _root() / project_id / "anexo12" / data.persona_id / f"anexo_12_r{revision}.pdf"
+    output = _root() / project_id / "anexo12" / data.persona_id / f"anexo_12_r{revision}_{uuid4().hex}.pdf"
     await run_in_threadpool(
         generate_annex12_pdf,
         output,
@@ -1189,9 +1373,21 @@ async def save_registration(project_id: str, data: VolunteerRegistrationIn, user
         responsible_signature_path=responsible_signature,
         submitted_at=date.today(),
     )
+    role_id = _role_id('voluntario') if new_flow else None
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            if new_flow:
+                cur.execute('SELECT estado_flujo FROM rsu_volunteer_workflow WHERE proyecto_id=%s FOR UPDATE', (project_id,))
+                row = cur.fetchone()
+                cur.execute("""SELECT cr.nombre,vr.estado FROM rol_proyecto rp JOIN catalogo_rol cr ON cr.rol_id=rp.rol_id
+                    LEFT JOIN rsu_volunteer_registration vr ON vr.proyecto_id=rp.proyecto_id AND vr.persona_id=rp.persona_id AND vr.es_actual=1
+                    WHERE rp.proyecto_id=%s AND rp.persona_id=%s AND rp.activo=1 LIMIT 1""", (project_id,user.persona_id))
+                membership = cur.fetchone()
+                _check_self_enrollment({'estado_flujo': row[0] if row else None}, data.persona_id, user, bool(membership and (str(membership[0]).lower() != 'voluntario' or membership[1] == 'completado')))
+                if not membership:
+                    cur.execute("""INSERT INTO rol_proyecto (rol_proyecto_id,persona_id,proyecto_id,rol_id,horas_acumuladas,fecha_asignacion,activo)
+                        VALUES (%s,%s,%s,%s,0,CURDATE(),1)""", (str(uuid4()),user.persona_id,project_id,role_id))
             _store_missing_volunteer_personal_data(cur, data.persona_id, volunteer_person, volunteer_data)
             cur.execute("UPDATE rsu_volunteer_registration SET es_actual=0 WHERE proyecto_id=%s AND persona_id=%s", (project_id, data.persona_id))
             cur.execute(
@@ -1204,12 +1400,15 @@ async def save_registration(project_id: str, data: VolunteerRegistrationIn, user
                  json.dumps(data.discapacidad, ensure_ascii=False), photo, signature, fingerprint, str(output)),
             )
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             cur.close()
-    bundle = await run_in_threadpool(_regenerate_bundle, project_id)
+    bundle = None if new_flow else await run_in_threadpool(_regenerate_bundle, project_id)
     await notify_project_responsibles(
         project_id, notification_type="voluntariado_ficha_completada", title="Anexo 12 completado",
         message=f"{volunteer_person['nombre_completo']} completó su ficha de registro.", module="Voluntariado",
@@ -1219,7 +1418,7 @@ async def save_registration(project_id: str, data: VolunteerRegistrationIn, user
     )
     auto_revision = None
     members_after_save = _members(project_id)
-    if members_after_save and all(item.get("estado_anexo12") == "completado" for item in members_after_save):
+    if not new_flow and members_after_save and all(item.get("estado_anexo12") == "completado" for item in members_after_save):
         auto_revision = await run_in_threadpool(_present_initial_records, project_id)
         if auto_revision is not None:
             await _notify_initial_submission(project_id, auto_revision, user.nombre_completo)
@@ -1242,14 +1441,15 @@ def _present_initial_records(project_id: str) -> int | None:
             return None
         if current_state not in {"voluntariado_pendiente_fichas", "voluntariado_observado_inicial"}:
             raise HTTPException(status_code=400, detail="El expediente no está listo para una presentación inicial.")
+        new_flow = _new_flow(project_id)
         members = _members(project_id)
-        if not members or any(item.get("estado_anexo12") != "completado" for item in members):
+        if not new_flow and (not members or any(item.get("estado_anexo12") != "completado" for item in members)):
             raise HTTPException(status_code=400, detail="Todos los colaboradores deben completar el Anexo 12 antes de presentar el expediente.")
         bundle = fetch_one(
             "SELECT * FROM rsu_volunteer_annex12_bundle WHERE proyecto_id=%s AND es_actual=1 LIMIT 1",
             (project_id,),
         )
-        if not bundle:
+        if not new_flow and not bundle:
             raise HTTPException(status_code=400, detail="No se pudo generar el Anexo 12 consolidado.")
         responsible = _responsible(project_id)
         revision = int(project.get("revision_inicial") or 1)
@@ -1264,24 +1464,25 @@ def _present_initial_records(project_id: str) -> int | None:
                     _insert_submission(cur, project_id, 1, responsible["persona_id"], current_a1["contenido"], revision)
                 if current_a11 and int(current_a11.get("revision") or 0) < revision:
                     _insert_submission(cur, project_id, 11, responsible["persona_id"], current_a11["contenido"], revision)
-                _insert_submission(
-                    cur,
-                    project_id,
-                    12,
-                    responsible["persona_id"],
-                    {
-                        "bundle_id": bundle["bundle_id"],
-                        "archivo_url": bundle["archivo_url"],
-                        "cantidad_fichas": bundle["cantidad_fichas"],
-                        "sha256": bundle["sha256"],
-                    },
-                    revision,
-                )
+                if not new_flow:
+                    _insert_submission(
+                        cur,
+                        project_id,
+                        12,
+                        responsible["persona_id"],
+                        {
+                            "bundle_id": bundle["bundle_id"],
+                            "archivo_url": bundle["archivo_url"],
+                            "cantidad_fichas": bundle["cantidad_fichas"],
+                            "sha256": bundle["sha256"],
+                        },
+                        revision,
+                    )
                 cur.execute(
-                    "UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s AND anexo_numero=12",
+                    "UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s AND anexo_numero IN (11,12)",
                     (project_id,),
                 )
-                _assign_reviewers(cur, project_id, 12, revision)
+                _assign_reviewers(cur, project_id, 11 if new_flow else 12, revision)
                 cur.execute(
                     """UPDATE rsu_volunteer_workflow
                        SET estado_flujo='voluntariado_en_evaluacion_inicial',etapa_actual='evaluacion_inicial',
@@ -1303,6 +1504,15 @@ def _present_initial_records(project_id: str) -> int | None:
 
 
 async def _notify_initial_submission(project_id: str, revision: int, generated_by: str) -> None:
+    project = _project_row(project_id)
+    if _new_flow(project_id):
+        director = _authority('director_rsu')
+        if director and director.get('usuario_id'):
+            await notify_users([str(director['usuario_id'])], notification_type='voluntariado_evaluacion',
+                title='Plan de voluntariado pendiente de evaluación', message=f"Revisa los Anexos 1 y 11 de «{project['titulo']}».",
+                module='Voluntariado', priority='alta', entity_type='voluntariado', entity_id=project_id, project_id=project_id,
+                annex_number=11, event_key=f'voluntariado:{project_id}:plan:r{revision}', generated_by=generated_by, important=True)
+        return
     project = _project_row(project_id)
     common = {
         "notification_type": "voluntariado_presentado",
@@ -1364,13 +1574,23 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
     project = _assert_access(project_id, reviewer)
     assignment = _assignment(project_id, annex, reviewer)
     if not assignment:
+        if annex == 11 and data.resultado == 'aprobado' and _can_retry_initial_memo(project, reviewer):
+            return await _finish_volunteer_approval(project_id, annex, int(project['revision_inicial']), reviewer, project)
         raise HTTPException(status_code=403, detail="No tienes una evaluación pendiente para este expediente.")
+    if annex == 11 and data.resultado == 'aprobado':
+        from app.services.participant_signatures import institutional_signature_path
+        institutional_signature_path(_authority('director_rsu'))
     revision = int(assignment.get("revision") or 1)
     deadline = _add_business_days(date.today(), 3) if data.resultado == "observado" else None
     evaluation_id = str(uuid4())
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            if annex == 11:
+                cur.execute('SELECT estado FROM rsu_project_review_assignment WHERE assignment_id=%s FOR UPDATE', (assignment['assignment_id'],))
+                locked = cur.fetchone()
+                if not locked or locked[0] != 'pendiente':
+                    raise HTTPException(409, 'Esta revisión ya fue atendida. Actualiza el expediente.')
             cur.execute(
                 """INSERT INTO rsu_annex_evaluation
                    (evaluation_id,proyecto_id,anexo_numero,revision,evaluador_persona_id,criterios_json,total_si,total_no,
@@ -1387,8 +1607,8 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
                 (data.resultado, evaluation_id, reviewer.persona_id, assignment["assignment_id"]),
             )
             if data.resultado == "observado":
-                flow = "voluntariado_observado_inicial" if annex == 12 else "voluntariado_observado_final"
-                stage = "subsanacion_inicial" if annex == 12 else "subsanacion_final"
+                flow = "voluntariado_observado_inicial" if annex in (11, 12) else "voluntariado_observado_final"
+                stage = "subsanacion_inicial" if annex in (11, 12) else "subsanacion_final"
                 cur.execute(
                     "UPDATE rsu_volunteer_workflow SET estado_flujo=%s,etapa_actual=%s,fecha_limite_subsanacion=%s WHERE proyecto_id=%s",
                     (flow, stage, deadline, project_id),
@@ -1400,6 +1620,9 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
                     (project_id, annex, revision, assignment["assignment_id"]),
                 )
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1415,23 +1638,38 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
             generated_by=reviewer.nombre_completo, important=True,
         )
         return _payload(project_id, reviewer)
+    return await _finish_volunteer_approval(project_id, annex, revision, reviewer, project)
+
+
+def _can_retry_initial_memo(project, user):
+    if str(user.rol_sistema or '').lower() != 'director_rsu' or project.get('estado_flujo') != 'voluntariado_en_evaluacion_inicial':
+        return False
+    return bool(fetch_one("""SELECT 1 AS ok FROM rsu_project_review_assignment WHERE proyecto_id=%s AND anexo_numero=11
+         AND revision=%s AND rol_revisor='director_rsu' AND revisor_persona_id=%s AND activo=1 AND estado='aprobado' LIMIT 1""",
+         (project['proyecto_id'],project['revision_inicial'],user.persona_id)))
+
+
+async def _finish_volunteer_approval(project_id, annex, revision, reviewer, project):
     pending = fetch_one(
         """SELECT COUNT(*) AS total FROM rsu_project_review_assignment
            WHERE proyecto_id=%s AND anexo_numero=%s AND revision=%s AND activo=1 AND estado='pendiente'""",
         (project_id, annex, revision),
     )
     if int((pending or {}).get("total") or 0) == 0:
-        kind = "aprobacion_inicial" if annex == 12 else "aprobacion_final"
+        kind = "aprobacion_inicial" if annex in (11, 12) else "aprobacion_final"
         memo = await run_in_threadpool(_issue_memorandum, project_id, kind, reviewer)
         with get_connection() as conn:
             cur = conn.cursor()
             try:
-                if annex == 12:
+                if annex in (11, 12):
                     cur.execute(
                         """UPDATE rsu_volunteer_workflow SET estado_flujo='voluntariado_memorandum_inicial',etapa_actual='lista_ejecucion',
-                           fecha_aprobacion_inicial=NOW(),fecha_memorandum_inicial=NOW(),fecha_limite_subsanacion=NULL WHERE proyecto_id=%s""",
+                           fecha_aprobacion_inicial=NOW(),fecha_memorandum_inicial=NOW(),fecha_limite_subsanacion=NULL WHERE proyecto_id=%s AND estado_flujo='voluntariado_en_evaluacion_inicial'""",
                         (project_id,),
                     )
+                    if cur.rowcount != 1:
+                        conn.rollback()
+                        return _payload(project_id, reviewer)
                     state = "voluntariado_memorandum_inicial"
                 else:
                     cur.execute(
@@ -1464,7 +1702,7 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
 @router.post("/{project_id}/evaluar-inicial")
 @worker_endpoint
 async def evaluate_initial(project_id: str, data: VolunteerEvaluationIn, user: AuthUser = Depends(get_current_user)):
-    return await _evaluate(project_id, 12, data, user)
+    return await _evaluate(project_id, 11 if _new_flow(project_id) else 12, data, user)
 
 
 @router.post("/{project_id}/iniciar-ejecucion")
@@ -1473,13 +1711,25 @@ async def start_execution(project_id: str, data: VolunteerStartIn, user: AuthUse
     project = _assert_owner(project_id, user)
     if project["estado_flujo"] != "voluntariado_memorandum_inicial":
         raise HTTPException(status_code=400, detail="El voluntariado debe contar con el memorándum inicial antes de ejecutarse.")
+    if _new_flow(project_id) and any(m.get('estado_anexo12') != 'completado' for m in _members(project_id)):
+        raise HTTPException(409, 'Hay integrantes históricos sin Anexo 12 completo. Deben completar su ficha antes de ejecutar.')
     state = "voluntariado_en_ejecucion_interno" if data.modalidad == "interno" else "voluntariado_en_ejecucion_externo"
-    execute(
-        """UPDATE rsu_volunteer_workflow SET estado_flujo=%s,etapa_actual='ejecucion',modalidad=%s,
-           fecha_inicio_ejecucion=%s WHERE proyecto_id=%s""",
-        (state, data.modalidad, data.fecha_inicio_real or date.today(), project_id),
-    )
-    execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (_state_id(state), project_id))
+    state_id = _state_id(state)
+    with get_connection() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute("""UPDATE rsu_volunteer_workflow SET estado_flujo=%s,etapa_actual='ejecucion',modalidad=%s,
+                fecha_inicio_ejecucion=%s WHERE proyecto_id=%s AND estado_flujo='voluntariado_memorandum_inicial'""",
+                (state,data.modalidad,data.fecha_inicio_real or date.today(),project_id))
+            if cur.rowcount != 1:
+                raise HTTPException(409, 'La fase del voluntariado cambió. Actualiza el expediente.')
+            cur.execute('UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s',(state_id,project_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
     await notify_admins(
         notification_type="voluntariado_en_ejecucion", title="Voluntariado en ejecución",
         message=f"«{project['titulo']}» inició como voluntariado {data.modalidad}.", module="Voluntariado",
@@ -1498,6 +1748,11 @@ async def submit_closure(project_id: str, data: VolunteerClosureIn, user: AuthUs
     ensure_registered(data, {"fecha_inicio": project.get("fecha_inicio_ejecucion"), **{key: plan.get(key) for key in ("beneficiario_institucion", "beneficiario_facultad", "beneficiario_escuela")}})
     if project["estado_flujo"] not in {"voluntariado_en_ejecucion_interno", "voluntariado_en_ejecucion_externo", "voluntariado_observado_final"}:
         raise HTTPException(status_code=400, detail="El informe final no puede presentarse en la etapa actual.")
+    if plan.get('inscripcion_posterior'):
+        try:
+            validate_volunteer_schedule(data.horario, data.fecha_inicio, data.fecha_fin)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     revision = int(project.get("revision_final") or 1) + (1 if project["estado_flujo"] == "voluntariado_observado_final" else 0)
     evidence_paths: list[tuple[str, str]] = []
     for item in data.evidencias:
@@ -1560,6 +1815,8 @@ async def certify(project_id: str, data: VolunteerCertificateIn, admin: AuthUser
     project = _assert_access(project_id, admin)
     if project["estado_flujo"] != "voluntariado_en_certificacion":
         raise HTTPException(status_code=400, detail="El voluntariado no está habilitado para certificación.")
+    if _new_flow(project_id) and data.horas_certificadas != 16:
+        raise HTTPException(400, 'La certificación de este voluntariado debe ser de 16 horas.')
     people = [_responsible(project_id)] + _members(project_id)
     emitted = data.fecha_emision or date.today()
     director = _authority("director_rsu")
@@ -1661,9 +1918,15 @@ def _pdf_path(project_id: str, annex: int) -> Path:
         if not submission:
             raise HTTPException(status_code=404, detail="El Anexo 11 no está disponible.")
         output = _root() / project_id / "anexos" / f"anexo_11_r{submission['revision']}.pdf"
-        generate_annex11_pdf(output, responsible=responsible, project=project, content=submission["contenido"], members=_members(project_id), signature_path=signature)
+        generate_annex11_pdf(output, responsible=responsible, project=project, content=submission["contenido"], members=[] if _new_flow(project_id) else _members(project_id), signature_path=signature)
         return output
     if annex == 12:
+        if _new_flow(project_id):
+            with _INITIAL_SUBMISSION_LOCK:
+                current = fetch_one('SELECT cantidad_fichas FROM rsu_volunteer_annex12_bundle WHERE proyecto_id=%s AND es_actual=1 LIMIT 1', (project_id,))
+                count = fetch_one("SELECT COUNT(*) AS total FROM rsu_volunteer_registration WHERE proyecto_id=%s AND es_actual=1 AND estado='completado'", (project_id,))
+                if not current or int(current['cantidad_fichas']) != int((count or {}).get('total') or 0):
+                    _regenerate_bundle(project_id)
         bundle = fetch_one("SELECT archivo_url FROM rsu_volunteer_annex12_bundle WHERE proyecto_id=%s AND es_actual=1 LIMIT 1", (project_id,))
         if not bundle or not restore(bundle["archivo_url"]).exists():
             raise HTTPException(status_code=404, detail="El Anexo 12 consolidado no está disponible.")
@@ -1683,7 +1946,15 @@ def _pdf_path(project_id: str, annex: int) -> Path:
 @worker_endpoint
 async def download_annex(project_id: str, annex_number: int, user: AuthUser = Depends(get_current_user)):
     _assert_access(project_id, user)
-    path = await run_in_threadpool(_pdf_path, project_id, int(annex_number))
+    if int(annex_number) == 12 and _new_flow(project_id) and str(user.rol_sistema).lower() not in {'administrador_rsu','director_rsu'} and str(_responsible(project_id)['persona_id']) != str(user.persona_id):
+        own = fetch_one('SELECT pdf_url FROM rsu_volunteer_registration WHERE proyecto_id=%s AND persona_id=%s AND es_actual=1 AND estado=\'completado\' LIMIT 1',(project_id,user.persona_id))
+        if not own:
+            raise HTTPException(404, 'No tienes una ficha individual registrada.')
+        path = restore(own['pdf_url'])
+        if not path.is_file():
+            raise HTTPException(404,'No se encuentra el PDF de tu ficha.')
+    else:
+        path = await run_in_threadpool(_pdf_path, project_id, int(annex_number))
     return FileResponse(path, media_type="application/pdf", filename=project_download_filename(project_id, ".pdf", f"anexo-{annex_number}"))
 
 

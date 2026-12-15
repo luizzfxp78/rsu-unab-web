@@ -205,13 +205,14 @@ def ensure_volunteer_schema() -> None:
             """
             INSERT INTO tipo_proyecto
             (tipo_proyecto_id,nombre,horas_minimas,horas_jornada_minima,descripcion)
-            VALUES (UUID(),'Voluntariado RSU',1,1,'Plan anual permanente de voluntariado universitario')
+            VALUES (UUID(),'Voluntariado RSU',16,3,'Plan anual permanente de voluntariado universitario')
             """
         )
         activity_type = fetch_one(
             "SELECT tipo_proyecto_id FROM tipo_proyecto WHERE LOWER(nombre) LIKE '%voluntariado%' LIMIT 1"
         )
     type_id = str(activity_type["tipo_proyecto_id"])
+    execute("UPDATE tipo_proyecto SET horas_minimas=16,horas_jornada_minima=3 WHERE tipo_proyecto_id=%s AND (horas_minimas<>16 OR horas_jornada_minima<>3)", (type_id,))
     for name, annex, stage, required, description in [
         ("Solicitud de participación", "Anexo 1", "presentacion", 1, "Solicitud del responsable"),
         ("Plan de actividades de voluntariado", "Anexo 11", "presentacion", 1, "Plan inicial del voluntariado"),

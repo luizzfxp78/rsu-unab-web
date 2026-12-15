@@ -186,7 +186,7 @@ def _module_summaries(period_id: str | None, faculty: str | None, module: str | 
         f"""
         SELECT ({_module_case()}) AS modulo,
                COUNT(*) AS total,
-               SUM(CASE WHEN a.anexo_numero IN (4,9,12) THEN 1 ELSE 0 END) AS iniciales,
+               SUM(CASE WHEN a.anexo_numero IN (4,9,11,12) THEN 1 ELSE 0 END) AS iniciales,
                SUM(CASE WHEN a.anexo_numero IN (7,10,13) THEN 1 ELSE 0 END) AS finales,
                SUM(CASE WHEN ({status})='aprobada' THEN 1 ELSE 0 END) AS aprobadas,
                SUM(CASE WHEN ({status}) IN ('observada','subsanacion') THEN 1 ELSE 0 END) AS observadas
