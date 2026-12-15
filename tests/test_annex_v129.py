@@ -39,12 +39,18 @@ def test_annex2_week_widths_and_signers(tmp_path, count):
     project=sample(tmp_path,count)
     doc=Document(official_annex_template_path(2))
     _fill_annex2(doc, project, tmp_path)
-    assert len(doc.inline_shapes)==count
+    signers=[p for p in project['equipo'] if p['rol'] in ('responsable','corresponsable')]
+    assert len(doc.inline_shapes)==len(signers)
     signature_table=doc.tables[-1]
-    for i,person in enumerate(project['equipo']):
-        cell=signature_table.cell(i//2,i%2)
+    columns=min(2,len(signers))
+    for i,person in enumerate(signers):
+        cell=signature_table.cell(i//columns,i%columns)
         assert person['nombre_completo'] in cell.text
         assert len(cell._tc.xpath('.//w:drawing'))==1
+    for person in project['equipo']:
+        assert person['nombre_completo'] in doc.tables[0].cell(2,1).text
+        if person['rol']=='colaborador':
+            assert all(person['nombre_completo'] not in c.text for row in signature_table.rows for c in row.cells)
     weeks=[]
     for table in doc.tables[:-1]:
         assert sum(c.width.twips for c in table.columns) <= doc.sections[0].page_width.twips-doc.sections[0].left_margin.twips-doc.sections[0].right_margin.twips
@@ -59,13 +65,13 @@ def test_annex2_week_widths_and_signers(tmp_path, count):
 
 def test_missing_signature_not_assigned_to_other_person(tmp_path):
     project=sample(tmp_path,8,False)
-    project['_archivos_pdf'].pop(3)
+    project['_archivos_pdf'].pop(0)
     doc=Document(official_annex_template_path(2))
     _fill_annex2(doc,project,tmp_path)
-    cell=doc.tables[-1].cell(1,1)
+    cell=doc.tables[-1].cell(0,0)
     assert 'Firma no disponible' in cell.text
     assert not cell._tc.xpath('.//w:drawing')
-    assert len(doc.inline_shapes)==7
+    assert len(doc.inline_shapes)==0
     assert not any('PRESUPUESTO' in c.text for t in doc.tables for r in t.rows for c in r.cells)
 
 
@@ -96,4 +102,55 @@ def test_real_pdf_generation(tmp_path,number,monkeypatch):
     assert all(f'Participante ficticio {i+1:02d}' in text for i in range(18))
     if number==2:
         assert all(f'Semana {i}:' in text for i in range(1,17))
-        assert 'FIRMAS DEL EQUIPO DEL PROYECTO DE RSU' in text
+        assert 'FIRMAS DEL RESPONSABLE Y CORRESPONSABLES' in text
+        last=reader.pages[-1].extract_text() or ''
+        assert all(p['nombre_completo'] in last for p in project['equipo'] if p['rol']!='colaborador')
+        assert all(p['nombre_completo'] not in last for p in project['equipo'] if p['rol']=='colaborador')
+        # La plantilla también contiene un recurso gráfico institucional.
+        assert sum(im.image.width >= 400 and 3.2 < im.image.width/im.image.height < 3.5
+                   for im in reader.pages[-1].images)==3
+
+
+def test_one_corresponsable(tmp_path):
+    project=sample(tmp_path,18)
+    project['equipo'][7]['rol']='colaborador'
+    doc=Document(official_annex_template_path(2))
+    _fill_annex2(doc,project,tmp_path)
+    assert len(doc.inline_shapes)==2
+    assert len(doc.tables[-1].rows)==1
+    assert project['equipo'][7]['nombre_completo'] not in ' '.join(c.text for c in doc.tables[-1].rows[0].cells)
+
+
+def test_missing_corresponsable_signature(tmp_path):
+    project=sample(tmp_path,18)
+    project['_archivos_pdf'].pop(1)
+    doc=Document(official_annex_template_path(2))
+    _fill_annex2(doc,project,tmp_path)
+    assert len(doc.inline_shapes)==2
+    assert 'Firma no disponible' in doc.tables[-1].cell(0,1).text
+    assert not doc.tables[-1].cell(0,1)._tc.xpath('.//w:drawing')
+
+
+def test_annex2_cache_ignores_collaborator_signature_changes(tmp_path):
+    from app.services.annex_pdf import annex_pdf_fingerprint
+    project=sample(tmp_path,18)
+    before=annex_pdf_fingerprint(project,2)
+    project['_archivos_pdf'][3]['fecha_subida']='2026-12-15'
+    assert annex_pdf_fingerprint(project,2)==before
+    project['_archivos_pdf'][1]['fecha_subida']='2026-12-15'
+    assert annex_pdf_fingerprint(project,2)!=before
+
+
+@pytest.mark.skipif(not shutil.which('libreoffice'),reason='Requires LibreOffice')
+def test_real_pdf_student_signer(tmp_path):
+    from pypdf import PdfReader
+    project=sample(tmp_path,8)
+    out=tmp_path/'student.pdf'
+    assert generate_official_annex_pdf(out,project,2)
+    reader=PdfReader(out)
+    last=reader.pages[-1].extract_text() or ''
+    assert 'FIRMA DEL RESPONSABLE DEL PROYECTO DE RSU' in last
+    assert project['equipo'][0]['nombre_completo'] in last
+    assert all(p['nombre_completo'] not in last for p in project['equipo'][1:])
+    assert sum(im.image.width >= 400 and 3.2 < im.image.width/im.image.height < 3.5
+               for im in reader.pages[-1].images)==1

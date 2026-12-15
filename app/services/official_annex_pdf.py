@@ -290,7 +290,7 @@ def _clone_row(table, source_index: int = -1):
     return table.rows[-1]
 
 
-def _signature_files(project: dict[str, Any], annex_number: int) -> list[dict[str, Any]]:
+def _signature_files(project: dict[str, Any], annex_number: int, *, person_ids: set[str] | None = None) -> list[dict[str, Any]]:
     records = []
     for item in project.get("_archivos_pdf") or []:
         try:
@@ -298,6 +298,8 @@ def _signature_files(project: dict[str, Any], annex_number: int) -> list[dict[st
         except (TypeError, ValueError):
             continue
         if number != annex_number:
+            continue
+        if person_ids is not None and str(item.get("persona_firmante_id") or "") not in person_ids:
             continue
         path = restore(item.get("archivo_url"))
         if not path.is_file():
@@ -622,19 +624,33 @@ def _paginate_annex2_schedule(table, schedule):
     original.getparent().remove(original)
 
 
+def _annex2_signing_members(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """El Anexo 2 solo lleva firmas del responsable y corresponsables."""
+    return [person for role in ("responsable", "corresponsable")
+            for person in _team(project)
+            if str(person.get("rol") or "").strip().lower() == role]
+
+
 def _annex2_signature_block(document, project, temp_dir):
     """Only the signature submitted for this person in this project/annex.
     Never borrow another person's signature or use a later profile signature.
     """
-    team = _team(project)
-    records = _signature_files(project, 2)
+    team = _annex2_signing_members(project)
+    if not team:
+        return
+    person_ids = {str(person["persona_id"]) for person in team if person.get("persona_id")}
+    records = _signature_files(project, 2, person_ids=person_ids)
+    columns = min(2, len(team))
     heading = document.add_paragraph()
     heading.paragraph_format.page_break_before = True
     heading.paragraph_format.keep_with_next = True
-    _set_paragraph(heading, "FIRMAS DEL EQUIPO DEL PROYECTO DE RSU", size=12, bold=True, center=True)
+    title = ("FIRMAS DEL RESPONSABLE Y CORRESPONSABLES DEL PROYECTO DE RSU"
+             if any(str(p.get("rol") or "").strip().lower() == "corresponsable" for p in team)
+             else "FIRMA DEL RESPONSABLE DEL PROYECTO DE RSU")
+    _set_paragraph(heading, title, size=12, bold=True, center=True)
     heading.paragraph_format.page_break_before = True
     heading.paragraph_format.keep_with_next = True
-    table = document.add_table(rows=max(1, (len(team)+1)//2), cols=2)
+    table = document.add_table(rows=(len(team)+columns-1)//columns, cols=columns)
     _fit_table_to_page(table, document.sections[-1])
     _remove_table_borders(table)
     for i, person in enumerate(team):
@@ -642,9 +658,11 @@ def _annex2_signature_block(document, project, temp_dir):
         matches = [r for r in records if pid and str(r.get("persona_firmante_id") or "") == pid]
         # _archivos_pdf is queried newest first; retain deterministic order on ties.
         record = matches[0] if matches else None
-        cell = table.cell(i//2, i%2)
+        cell = table.cell(i//columns, i%columns)
+        if columns == 2 and i == len(team)-1 and i % 2 == 0:
+            cell = cell.merge(table.cell(i//columns, 1))
         _fill_signature_cell(cell, name=str(person.get("nombre_completo") or ""),
-            role=str(person.get("rol") or "").replace("_", " ").upper()+" DEL PROYECTO DE RSU",
+            role=str(person.get("rol") or "").strip().replace("_", " ").upper()+" DEL PROYECTO DE RSU",
             record=record, temp_dir=temp_dir, key=f"2_{i}")
         if not cell._tc.xpath(".//w:drawing"):
             note = cell.add_paragraph("Firma no disponible en el expediente")

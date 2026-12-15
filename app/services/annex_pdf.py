@@ -29,6 +29,7 @@ from reportlab.platypus import (
 
 from app.services.official_annex_pdf import (
     TEMPLATE_NAMES,
+    _annex2_signing_members,
     generate_official_annex_pdf,
     official_annex_template_path,
 )
@@ -138,6 +139,8 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
     if annex_number in {4, 7}:
         relevant_project["_autoridades_firma"] = project.get("_autoridades_firma")
 
+    signer_ids = {str(person["persona_id"]) for person in _annex2_signing_members(project)
+                  if person.get("persona_id")} if annex_number == 2 else set()
     file_rows: list[dict[str, Any]] = []
     for item in project.get("_archivos_pdf") or []:
         if not isinstance(item, dict):
@@ -148,6 +151,10 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
         except (TypeError, ValueError):
             item_annex_number = None
         if item_annex_number not in related_annexes:
+            continue
+        if (annex_number == 2
+                and "firma" in f"{item.get('proposito') or ''} {item.get('etiqueta') or ''}".lower()
+                and str(item.get("persona_firmante_id") or "") not in signer_ids):
             continue
         row = {
             key: item.get(key)
@@ -165,7 +172,7 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
         row["archivo"] = _file_signature(item.get("archivo_url"))
         file_rows.append(row)
     payload = {
-        "cache_version": _ANNEX_CACHE_VERSION + ("-v129-layout" if annex_number in {2, 3} else ""),
+        "cache_version": _ANNEX_CACHE_VERSION + ("-v129-layout" if annex_number in {2, 3} else "") + ("-v1212-signers" if annex_number == 2 else ""),
         "annex_number": annex_number,
         "template_name": TEMPLATE_NAMES.get(annex_number),
         "template": _file_signature(template),
