@@ -13,6 +13,7 @@ import threading
 import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -25,7 +26,6 @@ from app.services.registered_data import ensure_registered
 from app.api.deps import get_current_user, require_admin, require_project_reviewer
 from app.core.config import get_settings
 from app.db.mysql import execute, fetch_all, fetch_one, get_connection
-from app.db.specific_activity_schema import ensure_annual_specific_activity_call
 from app.schemas.auth import AuthUser
 from app.schemas.project_lifecycle import EncodedFileIn
 from app.services.certificate_pdf import generate_certificate_pdfs_batch
@@ -61,7 +61,6 @@ INITIAL_CRITERIA = [
     ("metodologia", "Metodología o estrategias"),
     ("impacto_social", "Impacto social"),
     ("medio_difusion", "Medio de difusión"),
-    ("financiamiento", "Financiamiento"),
 ]
 
 # El Anexo 10 no cuenta con una ficha de evaluación adicional. La revisión
@@ -77,11 +76,12 @@ class ActivityMemberIn(BaseModel):
 
 
 class ActivityCreateIn(BaseModel):
+    convocatoria_id: str | None = None
     titulo: str = Field(min_length=3, max_length=255)
     linea_accion_id: str
     fecha_inicio: date
     fecha_fin: date
-    horas_totales: int = Field(ge=16, le=2000)
+    horas_totales: Literal[16] = 16
     domicilio: str | None = None
     condicion: str | None = None
     lugar_entorno: str = Field(min_length=3)
@@ -91,7 +91,6 @@ class ActivityCreateIn(BaseModel):
     metodologia: str = Field(min_length=10)
     impacto_social: str = Field(min_length=10)
     medio_difusion: str = Field(min_length=3)
-    financiamiento: str = Field(min_length=2)
     miembros: list[ActivityMemberIn] = Field(default_factory=list)
     firmas: list[EncodedFileIn] = Field(default_factory=list)
 
@@ -100,6 +99,10 @@ class ActivityCreateIn(BaseModel):
         if self.fecha_fin < self.fecha_inicio:
             raise ValueError("La fecha de término no puede ser anterior a la fecha de inicio.")
         return self
+
+
+class ActivityEnrollmentIn(BaseModel):
+    firma: EncodedFileIn
 
 
 class CriterionIn(BaseModel):
@@ -120,7 +123,7 @@ class ActivityStartIn(BaseModel):
 class ActivityClosureIn(BaseModel):
     fecha_inicio: date
     fecha_fin: date
-    horas_totales: int = Field(ge=16, le=2000)
+    horas_totales: Literal[16] = 16
     lugar_entorno: str = Field(min_length=3)
     resumen: str = Field(min_length=10)
     problematica: str = Field(min_length=10)
@@ -128,7 +131,6 @@ class ActivityClosureIn(BaseModel):
     metodologia: str = Field(min_length=10)
     impacto_social: str = Field(min_length=10)
     evidencias_descripcion: str = Field(min_length=3)
-    financiamiento: str = Field(min_length=2)
 
     @model_validator(mode="after")
     def validate_dates(self):
@@ -139,7 +141,7 @@ class ActivityClosureIn(BaseModel):
 
 class ActivityCertificateIn(BaseModel):
     fecha_emision: date | None = None
-    horas_certificadas: int | None = Field(default=None, ge=16, le=2000)
+    horas_certificadas: Literal[16] | None = None
 
 
 def _settings_root() -> Path:
@@ -254,8 +256,8 @@ def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn],
     for item in files:
         if item.workflow_file_id:
             current = fetch_one(
-                "SELECT workflow_file_id FROM rsu_workflow_file WHERE workflow_file_id=%s AND proyecto_id=%s LIMIT 1",
-                (item.workflow_file_id, project_id),
+                "SELECT workflow_file_id FROM rsu_workflow_file WHERE workflow_file_id=%s AND proyecto_id=%s AND persona_firmante_id=%s LIMIT 1",
+                (item.workflow_file_id, project_id, item.person_id or uploader),
             )
             if not current:
                 raise HTTPException(status_code=400, detail="La firma guardada no pertenece a esta actividad.")
@@ -264,18 +266,17 @@ def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn],
         from app.services.signature_images import png_name
         file_id = str(uuid4())
         output = base / f"{file_id}{extension}"
+        cur.execute("""SELECT cr.nombre AS rol FROM rol_proyecto rp JOIN catalogo_rol cr ON cr.rol_id=rp.rol_id
+                       WHERE rp.proyecto_id=%s AND rp.persona_id=%s AND rp.activo=1 LIMIT 1""", (project_id,item.person_id or uploader))
+        role_row = cur.fetchone()
+        role = (role_row.get('rol') if isinstance(role_row,dict) else role_row[0]) if role_row else None
+        purpose = {'responsable':'firma_responsable_actividad','corresponsable':'firma_corresponsable_actividad',
+                   'docente_asesor':'firma_asesor_actividad','colaborador':'firma_colaborador_actividad'}.get(role)
+        if not purpose:
+            raise HTTPException(400,'La firma no corresponde a un integrante activo de la actividad.')
         output.write_bytes(content)
         persist(output)
         created.append(output)
-        label_lower = str(item.label or "").lower()
-        if "colaborador" in label_lower:
-            purpose = "firma_colaborador_actividad"
-        elif "asesor" in label_lower:
-            purpose = "firma_asesor_actividad"
-        elif "corresponsable" in label_lower:
-            purpose = "firma_corresponsable_actividad"
-        else:
-            purpose = "firma_responsable_actividad"
         cur.execute(
             """INSERT INTO rsu_workflow_file
                (workflow_file_id,proyecto_id,anexo_numero,proposito,etiqueta,persona_firmante_id,
@@ -380,6 +381,22 @@ def _validate_team(responsible_id: str, members: list[ActivityMemberIn]) -> str:
         if counts["docente_asesor"] != 1:
             raise HTTPException(status_code=400, detail="Una actividad liderada por estudiante debe incluir exactamente 1 docente asesor.")
     return leadership
+
+
+def _lock_teachers(cur, responsible_id, leadership, members, project_id=None):
+    teachers = ([responsible_id] if leadership == 'docente' else []) + [m.persona_id for m in members if m.rol in ('corresponsable','docente_asesor')]
+    for person_id in sorted(set(teachers)):
+        cur.execute("SELECT persona_id,CONCAT(nombres,' ',apellidos) FROM persona WHERE persona_id=%s FOR UPDATE", (person_id,))
+        person = cur.fetchall()
+        if not person:
+            raise HTTPException(400, 'No se encontró al docente seleccionado.')
+        teacher_name = person[0][1]
+        cur.execute("""SELECT r.proyecto_id FROM rol_proyecto r
+                       JOIN rsu_specific_activity_workflow w ON w.proyecto_id=r.proyecto_id
+                       WHERE r.persona_id=%s AND r.activo=1 AND w.estado_flujo <> 'actividad_no_presentada'
+                       AND (%s IS NULL OR r.proyecto_id<>%s) FOR UPDATE""", (person_id,project_id,project_id))
+        if cur.fetchall():
+            raise HTTPException(409, f'El docente {teacher_name} ya participa en otra actividad específica. Solo se permite una actividad por docente.')
 
 
 def _add_business_days(start: date, amount: int) -> date:
@@ -577,7 +594,10 @@ def _activity_payload(project_id: str, user: AuthUser | None = None) -> dict[str
         """
         SELECT p.proyecto_id,p.titulo,p.tipo_liderazgo,p.lugar_ejecucion,p.fecha_inicio,p.fecha_fin,
                p.fecha_presentacion,la.linea_accion_id,la.nombre AS linea_accion,pa.nombre AS periodo_academico,
-               tp.nombre AS tipo_proyecto,w.*
+               tp.nombre AS tipo_proyecto,w.*,
+               DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY) AS cierre_inscripcion,
+               TIMESTAMPDIFF(SECOND,NOW(),DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)) AS segundos_restantes,
+               (w.estado_flujo='actividad_memorandum_emitido' AND NOW()<DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)) AS inscripcion_abierta
         FROM proyecto p
         INNER JOIN linea_accion la ON la.linea_accion_id=p.linea_accion_id
         INNER JOIN periodo_academico pa ON pa.periodo_academico_id=p.periodo_academico_id
@@ -669,6 +689,9 @@ def _pdf_path(project_id: str, number: int, revision: int) -> Path:
 
 def _annex_pdf_data(project_id: str, number: int) -> dict[str, Any]:
     payload = _activity_payload(project_id)
+    if number == 8 and isinstance(payload.get("anexo_8", {}).get("equipo_plan"), list):
+        ids = set(payload["anexo_8"]["equipo_plan"])
+        payload["equipo"] = [m for m in payload["equipo"] if m.get("persona_id") in ids]
     if number == 9:
         evals = [e for e in payload["evaluaciones"] if int(e.get("anexo_numero") or 0) == 9]
         latest_revision = max([int(e.get("revision") or 0) for e in evals] or [1])
@@ -772,7 +795,7 @@ async def _notify_memorandum(project_id: str, kind: str, memo: dict[str, Any], e
         recipients,
         notification_type=f"actividad_{kind}_memorandum",
         title=f"{label} emitido",
-        message=f"El {label.lower()} de la actividad específica ya está disponible en el expediente.",
+        message=f"El {label.lower()} de la actividad específica ya está disponible en el expediente." + (" Las inscripciones de estudiantes quedan abiertas durante 48 horas." if kind == "aprobacion" else ""),
         module="Actividades específicas",
         priority="alta",
         entity_type="memorandum",
@@ -785,20 +808,91 @@ async def _notify_memorandum(project_id: str, kind: str, memo: dict[str, Any], e
     )
 
 
+def _today_lima():
+    return datetime.now(ZoneInfo("America/Lima")).date()
+
+
+def _active_call(call_id=None):
+    return fetch_one(
+        """SELECT c.*, ce.nombre AS estado, pa.nombre AS periodo,tp.nombre AS tipo
+           FROM convocatoria c JOIN catalogo_estado ce ON ce.catalogo_estado_id=c.estado_id
+           JOIN periodo_academico pa ON pa.periodo_academico_id=c.periodo_academico_id
+           JOIN tipo_proyecto tp ON tp.tipo_proyecto_id=c.tipo_proyecto_id
+           WHERE LOWER(tp.nombre) LIKE '%%actividades espec%%' AND LOWER(ce.nombre)='abierta'
+             AND c.fecha_inicio <= %s AND c.fecha_limite_presentacion >= %s
+             AND (%s IS NULL OR c.convocatoria_id=%s)
+           ORDER BY c.fecha_inicio DESC,c.convocatoria_id LIMIT 1""",
+        (_today_lima(), _today_lima(), call_id, call_id),
+    )
+
+
 @router.get("/convocatoria-vigente")
 def current_annual_call(user: AuthUser = Depends(get_current_user)):
-    year = date.today().year
-    call_id = ensure_annual_specific_activity_call(year)
-    row = fetch_one(
-        """SELECT c.convocatoria_id,c.fecha_inicio,c.fecha_limite_presentacion,ce.nombre AS estado,
-                  pa.nombre AS periodo,tp.nombre AS tipo
-           FROM convocatoria c INNER JOIN catalogo_estado ce ON ce.catalogo_estado_id=c.estado_id
-           INNER JOIN periodo_academico pa ON pa.periodo_academico_id=c.periodo_academico_id
-           INNER JOIN tipo_proyecto tp ON tp.tipo_proyecto_id=c.tipo_proyecto_id
-           WHERE c.convocatoria_id=%s""",
-        (call_id,),
-    )
-    return row
+    return _active_call()
+
+
+@router.get("/inscripciones-disponibles")
+def available_enrollments(user: AuthUser = Depends(get_current_user)):
+    if _person_type(user.persona_id) != 'estudiante':
+        return []
+    return fetch_all(
+        """SELECT p.proyecto_id,p.titulo,p.tipo_liderazgo,p.fecha_inicio,p.fecha_fin,p.lugar_ejecucion,
+                  CONCAT(pr.nombres,' ',pr.apellidos) AS responsable,
+                  DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY) AS cierre_inscripcion,
+                  TIMESTAMPDIFF(SECOND,NOW(),DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)) AS segundos_restantes,
+                  CASE WHEN p.tipo_liderazgo='docente' THEN 40 ELSE 15 END AS cupo_maximo,
+                  (SELECT COUNT(*) FROM rol_proyecto r JOIN catalogo_rol cr ON cr.rol_id=r.rol_id
+                   WHERE r.proyecto_id=p.proyecto_id AND r.activo=1 AND cr.nombre='colaborador') AS inscritos
+           FROM proyecto p JOIN rsu_specific_activity_workflow w ON w.proyecto_id=p.proyecto_id
+           JOIN rol_proyecto rr ON rr.proyecto_id=p.proyecto_id AND rr.activo=1
+           JOIN catalogo_rol rc ON rc.rol_id=rr.rol_id AND rc.nombre='responsable'
+           JOIN persona pr ON pr.persona_id=rr.persona_id
+           WHERE w.estado_flujo='actividad_memorandum_emitido' AND w.fecha_aprobacion_inicial IS NOT NULL
+             AND NOW() < DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)
+             AND NOT EXISTS (SELECT 1 FROM rol_proyecto r WHERE r.proyecto_id=p.proyecto_id AND r.persona_id=%s AND r.activo=1)
+           ORDER BY cierre_inscripcion,p.proyecto_id""", (user.persona_id,))
+
+
+@router.post("/{project_id}/inscribirse")
+@worker_endpoint
+async def enroll_activity(project_id: str, data: ActivityEnrollmentIn, user: AuthUser = Depends(get_current_user)):
+    _assert_activity_write_access(user)
+    if _person_type(user.persona_id) != 'estudiante':
+        raise HTTPException(403, 'Solo estudiantes pueden inscribirse como colaboradores.')
+    if data.firma.workflow_file_id or (data.firma.person_id and data.firma.person_id != user.persona_id):
+        raise HTTPException(400, 'Adjunta únicamente tu propia firma autorizada.')
+    # Validate before taking the transaction lock, including actual image bytes.
+    _validate_activity_file(data.firma)
+    role_id = _role_id('colaborador')
+    with get_connection() as conn:
+        cur = conn.cursor(dictionary=True, buffered=True)
+        try:
+            cur.execute("""SELECT w.estado_flujo,p.tipo_liderazgo,
+                        (NOW() < DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)) AS abierta
+                        FROM rsu_specific_activity_workflow w JOIN proyecto p ON p.proyecto_id=w.proyecto_id
+                        WHERE w.proyecto_id=%s FOR UPDATE""", (project_id,))
+            row = cur.fetchone()
+            if not row or row['estado_flujo'] != 'actividad_memorandum_emitido' or not row['abierta']:
+                raise HTTPException(409, 'La inscripción no está abierta o ya venció el plazo de 48 horas.')
+            cur.execute("SELECT persona_id,rol_id FROM rol_proyecto WHERE proyecto_id=%s AND activo=1 FOR UPDATE", (project_id,))
+            members = cur.fetchall()
+            if any(x['persona_id'] == user.persona_id for x in members):
+                raise HTTPException(409, 'Ya formas parte de esta actividad.')
+            if sum(x['rol_id'] == role_id for x in members) >= (40 if row['tipo_liderazgo']=='docente' else 15):
+                raise HTTPException(409, 'No quedan vacantes disponibles.')
+            cur.execute("""INSERT INTO rol_proyecto (rol_proyecto_id,persona_id,proyecto_id,rol_id,horas_semanales,horas_acumuladas,fecha_asignacion,activo)
+                        VALUES (%s,%s,%s,%s,NULL,0,CURDATE(),1)""", (str(uuid4()),user.persona_id,project_id,role_id))
+            data.firma.person_id = user.persona_id
+            data.firma.label = 'Firma del colaborador'
+            _store_activity_signatures(cur, project_id, [data.firma], user.persona_id)
+            conn.commit()
+        except HTTPException:
+            conn.rollback(); raise
+        except Exception as exc:
+            conn.rollback(); raise HTTPException(409, 'No se pudo completar la inscripción. Reintenta y verifica si ya apareces en el equipo.') from exc
+        finally:
+            cur.close()
+    return {'ok': True, 'proyecto_id': project_id}
 
 
 @router.get("/catalogo/criterios")
@@ -872,10 +966,10 @@ async def create_activity(data: ActivityCreateIn, user: AuthUser = Depends(get_c
     missing_signers = required_signers - supplied_signers
     if missing_signers:
         raise HTTPException(status_code=400, detail="Adjunta la firma del responsable y de todos los integrantes seleccionados.")
-    call_id = ensure_annual_specific_activity_call(date.today().year)
-    call = fetch_one("SELECT * FROM convocatoria WHERE convocatoria_id=%s", (call_id,))
-    if not call or not (call["fecha_inicio"] <= date.today() <= call["fecha_limite_presentacion"]):
-        raise HTTPException(status_code=400, detail="La convocatoria anual de actividades específicas no está vigente.")
+    call = _active_call(data.convocatoria_id)
+    if not call:
+        raise HTTPException(status_code=400, detail="Debe existir una convocatoria abierta y vigente de actividades específicas.")
+    call_id = str(call["convocatoria_id"])
     _validate_authorities_for_responsible = _authority("director_facultad", _person_faculty(user.persona_id))
     if not _validate_authorities_for_responsible:
         raise HTTPException(status_code=400, detail="La facultad del responsable debe tener un Director de Facultad activo.")
@@ -893,11 +987,18 @@ async def create_activity(data: ActivityCreateIn, user: AuthUser = Depends(get_c
         "metodologia": data.metodologia,
         "impacto_social": data.impacto_social,
         "medio_difusion": data.medio_difusion,
-        "financiamiento": data.financiamiento,
+        "equipo_plan": [user.persona_id] + [m.persona_id for m in data.miembros],
     }
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            _lock_teachers(cur, user.persona_id, leadership, data.miembros)
+            cur.execute("""SELECT c.convocatoria_id FROM convocatoria c JOIN catalogo_estado ce ON ce.catalogo_estado_id=c.estado_id
+                        JOIN tipo_proyecto tp ON tp.tipo_proyecto_id=c.tipo_proyecto_id
+                        WHERE c.convocatoria_id=%s AND LOWER(ce.nombre)='abierta' AND LOWER(tp.nombre) LIKE '%%actividades espec%%'
+                        AND c.fecha_inicio<=%s AND c.fecha_limite_presentacion>=%s FOR UPDATE""", (call_id,_today_lima(),_today_lima()))
+            if not cur.fetchall():
+                raise HTTPException(409, 'La convocatoria ya no está vigente.')
             cur.execute(
                 """INSERT INTO proyecto
                    (proyecto_id,convocatoria_id,periodo_academico_id,linea_accion_id,titulo,tipo_liderazgo,
@@ -933,6 +1034,9 @@ async def create_activity(data: ActivityCreateIn, user: AuthUser = Depends(get_c
             _insert_submission(cur, project_id, 8, user.persona_id, annex8, 1)
             _assign_reviewers(cur, project_id, 9, 1)
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -989,10 +1093,12 @@ async def correct_plan(project_id: str, data: ActivityCreateIn, user: AuthUser =
         raise HTTPException(status_code=400, detail="Adjunta la firma del responsable y de todos los integrantes seleccionados.")
     revision = int(activity.get("revision_inicial") or 1) + 1
     annex1 = {"domicilio": user.domicilio or data.domicilio or "", "condicion": user.condicion or data.condicion or leadership.title()}
-    annex8 = {key: getattr(data, key) for key in ("lugar_entorno", "resumen", "problematica", "objetivo", "metodologia", "impacto_social", "medio_difusion", "financiamiento")}
+    annex8 = {key: getattr(data, key) for key in ("lugar_entorno", "resumen", "problematica", "objetivo", "metodologia", "impacto_social", "medio_difusion")}
+    annex8["equipo_plan"] = [user.persona_id] + [m.persona_id for m in data.miembros]
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            _lock_teachers(cur, user.persona_id, leadership, data.miembros, project_id)
             cur.execute("DELETE FROM rol_proyecto WHERE proyecto_id=%s AND persona_id<>%s", (project_id, user.persona_id))
             for member in data.miembros:
                 cur.execute(
@@ -1020,6 +1126,9 @@ async def correct_plan(project_id: str, data: ActivityCreateIn, user: AuthUser =
             cur.execute("UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s AND anexo_numero=9", (project_id,))
             _assign_reviewers(cur, project_id, 9, revision)
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1083,6 +1192,9 @@ async def _evaluate(project_id: str, annex: int, data: ActivityEvaluationIn, rev
                 cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (_state_id(flow_state), project_id))
                 cur.execute("UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s AND anexo_numero=%s AND revision=%s AND assignment_id<>%s", (project_id, annex, revision, assignment["assignment_id"]))
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1115,10 +1227,11 @@ async def _evaluate(project_id: str, annex: int, data: ActivityEvaluationIn, rev
                 if annex == 9:
                     cur.execute(
                         """UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_memorandum_emitido',etapa_actual='lista_ejecucion',
-                           fecha_aprobacion_inicial=NOW(),fecha_limite_subsanacion=NULL WHERE proyecto_id=%s""",
+                           fecha_aprobacion_inicial=COALESCE(fecha_aprobacion_inicial,NOW()),fecha_limite_subsanacion=NULL WHERE proyecto_id=%s AND fecha_aprobacion_inicial IS NULL""",
                         (project_id,),
                     )
-                    cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (_state_id("actividad_memorandum_emitido"), project_id))
+                    if cur.rowcount:
+                        cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (_state_id("actividad_memorandum_emitido"), project_id))
                 else:
                     cur.execute(
                         """UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_certificacion',etapa_actual='certificacion',
@@ -1152,12 +1265,23 @@ async def start_execution(project_id: str, data: ActivityStartIn, user: AuthUser
         raise HTTPException(status_code=403, detail="Solo el responsable puede iniciar la ejecución.")
     if str(activity.get("estado_flujo")) != "actividad_memorandum_emitido":
         raise HTTPException(status_code=400, detail="La actividad aún no cuenta con el memorándum de aprobación.")
-    start = data.fecha_inicio_real or date.today()
-    execute(
-        """UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_en_ejecucion',etapa_actual='ejecucion',fecha_inicio_ejecucion=%s WHERE proyecto_id=%s""",
-        (start, project_id),
-    )
-    execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (_state_id("actividad_en_ejecucion"), project_id))
+    start = data.fecha_inicio_real or _today_lima()
+    state_id = _state_id("actividad_en_ejecucion")
+    with get_connection() as conn:
+        cur = conn.cursor(buffered=True)
+        try:
+            cur.execute("""SELECT estado_flujo,(NOW()<DATE_ADD(fecha_aprobacion_inicial,INTERVAL 2 DAY))
+                        FROM rsu_specific_activity_workflow WHERE proyecto_id=%s FOR UPDATE""", (project_id,))
+            row = cur.fetchone()
+            if not row or row[0] != 'actividad_memorandum_emitido' or row[1]:
+                raise HTTPException(409, 'Espera el cierre del plazo de inscripción de 48 horas antes de iniciar la ejecución.')
+            cur.execute("UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_en_ejecucion',etapa_actual='ejecucion',fecha_inicio_ejecucion=%s WHERE proyecto_id=%s", (start,project_id))
+            cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (state_id,project_id))
+            conn.commit()
+        except Exception:
+            conn.rollback(); raise
+        finally:
+            cur.close()
     await notify_admins(
         notification_type="actividad_ejecucion_iniciada", title="Ejecución iniciada",
         message=f"El responsable inició la ejecución de «{activity['titulo']}».", module="Actividades específicas",
@@ -1189,7 +1313,7 @@ async def submit_closure(project_id: str, data: ActivityClosureIn, user: AuthUse
     content = {
         "lugar_entorno": data.lugar_entorno, "resumen": data.resumen, "problematica": data.problematica,
         "objetivo": data.objetivo, "metodologia": data.metodologia, "impacto_social": data.impacto_social,
-        "evidencias": data.evidencias_descripcion, "financiamiento": data.financiamiento,
+        "evidencias": data.evidencias_descripcion,
     }
     with get_connection() as conn:
         cur = conn.cursor()
@@ -1208,6 +1332,9 @@ async def submit_closure(project_id: str, data: ActivityClosureIn, user: AuthUse
             cur.execute("UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s AND anexo_numero=10", (project_id,))
             _assign_reviewers(cur, project_id, 10, revision)
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1249,7 +1376,7 @@ async def certify(project_id: str, data: ActivityCertificateIn, admin: AuthUser 
     if not signature.exists():
         raise HTTPException(status_code=400, detail="La Dirección de RSU debe tener una firma institucional registrada.")
     emitted = data.fecha_emision or date.today()
-    hours = int(data.horas_certificadas or activity.get("horas_totales") or 16)
+    hours = 16
     base = _settings_root() / project_id / "certificados"
     base.mkdir(parents=True, exist_ok=True)
     jobs: list[tuple[Path, dict[str, Any]]] = []
@@ -1293,6 +1420,9 @@ async def certify(project_id: str, data: ActivityCertificateIn, admin: AuthUser 
             cur.execute("UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_certificada',etapa_actual='finalizada',fecha_certificacion=NOW() WHERE proyecto_id=%s", (project_id,))
             cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (_state_id("actividad_certificada"), project_id))
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
