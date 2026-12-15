@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from app.services.registered_data import ensure_registered
@@ -116,20 +116,78 @@ class VolunteerRegistrationIn(BaseModel):
     huella: EncodedFileIn
 
 
-class VolunteerEvaluationIn(BaseModel):
-    resultado: Literal["aprobado", "observado"]
-    observaciones: str | None = None
+def volunteer_criteria(annex: int) -> dict[str, str]:
+    if annex == 13:
+        return {
+            'fecha_inicio': 'Fechas de ejecución del informe final (Anexo 13)',
+            'beneficiario_institucion': 'Institución beneficiaria y lugar de ejecución',
+            'semanas': 'Actividades y jornadas realizadas',
+            'horario': 'Horas de participación realizadas',
+            'evidencias_descripcion': 'Descripción y evidencias del voluntariado',
+            'firma_responsable': 'Firma del responsable del informe final',
+        }
+    criteria = {
+        'solicitud': 'Datos y firma de la solicitud de participación (Anexo 1)',
+        'titulo': 'Título y línea de acción del plan (Anexo 11)',
+        'beneficiario_institucion': 'Institución beneficiaria',
+        'problemas': 'Problemas identificados',
+        'necesidades': 'Necesidades identificadas',
+        'objetivo': 'Objetivo del voluntariado',
+        'actividades': 'Actividades propuestas',
+        'horario': 'Fechas y horario de ejecución',
+    }
+    if annex == 12:
+        criteria['fichas'] = 'Fichas individuales del Anexo 12 (expediente histórico)'
+    return criteria
+
+
+class VolunteerCriterionIn(BaseModel):
+    clave: str
+    cumple: StrictBool
+    observacion: str | None = Field(default=None, max_length=2000)
 
     @model_validator(mode="after")
-    def validate_observation(self):
-        if self.resultado == "observado" and not str(self.observaciones or "").strip():
-            raise ValueError("Registra la observación que deberá subsanar el responsable.")
+    def validate_note(self):
+        self.observacion = str(self.observacion or '').strip() or None
+        if not self.cumple and not self.observacion:
+            raise ValueError('Registra una observación para cada criterio marcado No.')
+        if self.cumple:
+            self.observacion = None
         return self
+
+
+class VolunteerEvaluationIn(BaseModel):
+    criterios: list[VolunteerCriterionIn] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        if len({c.clave for c in self.criterios}) != len(self.criterios):
+            raise ValueError('No se permiten criterios duplicados.')
+        return self
+
+    @property
+    def resultado(self):
+        return 'aprobado' if all(c.cumple for c in self.criterios) else 'observado'
+
+    def observation_summary(self, annex):
+        labels = volunteer_criteria(annex)
+        return '\n'.join(f'{labels.get(c.clave, c.clave)}: {c.observacion}' for c in self.criterios if not c.cumple) or None
 
 
 class VolunteerStartIn(BaseModel):
     modalidad: Literal["interno", "externo"]
     fecha_inicio_real: date | None = None
+
+
+class VolunteerAdvanceIn(VolunteerStartIn):
+    motivo: str = Field(min_length=10, max_length=350)
+
+    @model_validator(mode="after")
+    def validate_reason(self):
+        self.motivo = self.motivo.strip()
+        if len(self.motivo) < 10:
+            raise ValueError('Indica un motivo de al menos 10 caracteres.')
+        return self
 
 
 class VolunteerWeekIn(BaseModel):
@@ -686,14 +744,15 @@ def _store_responsible_signature(project_id: str, item: EncodedFileIn | None, pe
 
 
 def _assign_reviewers(cur, project_id: str, annex: int, revision: int, *, external: bool = False) -> None:
-    if annex == 11:
-        director = _authority('director_rsu')
-        if not director:
-            raise HTTPException(400, 'Debe existir una Dirección de RSU activa.')
+    if annex in (11, 12):
+        authority = _authority('director_rsu') or _authority('administrador_rsu')
+        if not authority:
+            raise HTTPException(400, 'Debe existir una autoridad de RSU activa.')
+        # Una sola asignación compartida. Ambas cuentas pueden resolverla.
         cur.execute("""INSERT INTO rsu_project_review_assignment
             (assignment_id,proyecto_id,anexo_numero,revision,rol_revisor,revisor_persona_id,facultad,estado,activo)
-            VALUES (%s,%s,11,%s,'director_rsu',%s,NULL,'pendiente',1)""",
-            (str(uuid4()), project_id, revision, director['persona_id']))
+            VALUES (%s,%s,%s,%s,'director_rsu',%s,NULL,'pendiente',1)""",
+            (str(uuid4()), project_id, annex, revision, authority['persona_id']))
         return
     responsible = _responsible(project_id)
     admin = _authority("administrador_rsu") or _authority("director_rsu")
@@ -719,8 +778,18 @@ def _assign_reviewers(cur, project_id: str, annex: int, revision: int, *, extern
 
 def _assignment(project_id: str, annex: int, user: AuthUser) -> dict[str, Any] | None:
     role = str(user.rol_sistema or "").lower()
-    if annex == 11 and role != 'director_rsu':
-        return None
+    if annex in (11, 12):
+        if role not in {'administrador_rsu','director_rsu'}:
+            return None
+        return fetch_one("""SELECT a.* FROM rsu_project_review_assignment a
+            JOIN rsu_volunteer_workflow w ON w.proyecto_id=a.proyecto_id
+            WHERE a.proyecto_id=%s AND a.anexo_numero=%s AND a.revision=w.revision_inicial
+            AND w.estado_flujo='voluntariado_en_evaluacion_inicial' AND a.activo=1 AND a.estado='pendiente'
+            AND a.rol_revisor IN ('administrador_rsu','director_rsu')
+            AND NOT EXISTS (SELECT 1 FROM rsu_project_review_assignment b WHERE b.proyecto_id=a.proyecto_id
+                AND b.anexo_numero=a.anexo_numero AND b.revision=a.revision AND b.activo=1
+                AND b.rol_revisor IN ('administrador_rsu','director_rsu') AND b.estado='aprobado')
+            ORDER BY a.fecha_asignacion DESC LIMIT 1""", (project_id,annex))
     return fetch_one(
         """SELECT * FROM rsu_project_review_assignment
            WHERE proyecto_id=%s AND anexo_numero=%s AND activo=1 AND estado='pendiente'
@@ -731,9 +800,9 @@ def _assignment(project_id: str, annex: int, user: AuthUser) -> dict[str, Any] |
 
 
 def _reviews(project_id: str, annex: int) -> list[dict[str, Any]]:
-    return fetch_all(
-        """SELECT a.assignment_id,a.rol_revisor,a.estado,a.revision,a.fecha_revision,a.facultad,
-                  CONCAT(p.nombres,' ',p.apellidos) AS revisor,e.observaciones,e.fecha_limite_subsanacion
+    rows = fetch_all(
+        """SELECT a.assignment_id,COALESCE(e.rol_revisor,a.rol_revisor) AS rol_revisor,a.estado,a.revision,a.fecha_revision,a.facultad,a.anexo_numero,
+                  CONCAT(p.nombres,' ',p.apellidos) AS revisor,e.observaciones,e.fecha_limite_subsanacion,e.criterios_json,e.total_si,e.total_no
            FROM rsu_project_review_assignment a
            LEFT JOIN persona p ON p.persona_id=a.revisor_persona_id
            LEFT JOIN rsu_annex_evaluation e ON e.evaluation_id=a.evaluation_id
@@ -741,6 +810,16 @@ def _reviews(project_id: str, annex: int) -> list[dict[str, Any]]:
            ORDER BY a.revision DESC,a.rol_revisor""",
         (project_id, annex),
     )
+    for row in rows:
+        raw = row.pop('criterios_json', None)
+        try:
+            row['criterios'] = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except (TypeError, ValueError):
+            row['criterios'] = []
+        row['fecha_evaluacion'] = row.get('fecha_revision')
+        row['evaluador'] = row.get('revisor')
+        row['resultado'] = row.get('estado')
+    return rows
 
 
 def _can_write_registration(project_id: str, person_id: str, user: AuthUser) -> None:
@@ -844,7 +923,8 @@ def _payload(project_id: str, user: AuthUser) -> dict[str, Any]:
     )
     a1, a11, a13 = (_current_submission(project_id, n) for n in (1, 11, 13))
     initial_annex = 11 if _new_flow(project_id) else 12
-    can_initial = bool(_assignment(project_id, initial_annex, user)) or (initial_annex == 11 and _can_retry_initial_memo(project, user))
+    can_initial = bool(_assignment(project_id, initial_annex, user))
+    can_retry = _can_retry_initial_memo(project, user, initial_annex)
     can_final = bool(_assignment(project_id, 13, user))
     own_registration = next((x for x in members if str(x['persona_id']) == str(user.persona_id) and x.get('estado_anexo12') == 'completado'), None)
 
@@ -870,10 +950,19 @@ def _payload(project_id: str, user: AuthUser) -> dict[str, Any]:
         "memorandums": memos,
         "certificados": certificates,
         "puede_evaluar_inicial": can_initial,
+        "puede_reintentar_memorandum": can_retry,
+        "historial": fetch_all("""SELECT h.*,CONCAT(p.nombres,' ',p.apellidos) AS cambiado_por_nombre
+            FROM rsu_workflow_history h LEFT JOIN persona p ON p.persona_id=h.cambiado_por
+            WHERE h.proyecto_id=%s ORDER BY h.fecha_cambio""", (project_id,)),
         "puede_evaluar_final": can_final,
         "es_responsable": str(responsible["persona_id"]) == str(user.persona_id),
         "es_colaborador": any(str(item["persona_id"]) == str(user.persona_id) for item in members),
     }
+
+
+@router.get("/catalogo/criterios")
+def volunteer_evaluation_catalog(user: AuthUser = Depends(get_current_user)):
+    return {str(n): volunteer_criteria(n) for n in (11, 12, 13)}
 
 
 @router.get("/convocatoria-vigente")
@@ -971,7 +1060,7 @@ def volunteer_people(q: str | None = None, user: AuthUser = Depends(get_current_
 @router.get("")
 def list_volunteers(user: AuthUser = Depends(get_current_user)):
     role = str(user.rol_sistema or "").lower()
-    params: list[Any] = [user.persona_id, user.persona_id, user.persona_id, user.persona_id, user.persona_id]
+    params: list[Any] = [user.persona_id, user.persona_id, user.persona_id, role, user.persona_id]
     if role in {"administrador_rsu", "director_rsu", "vicepresidente_academico"}:
         scope = "1=1"
     elif role == "director_facultad":
@@ -1002,8 +1091,13 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
                ),'pendiente') AS mi_estado_anexo12,
                EXISTS (
                    SELECT 1 FROM rsu_project_review_assignment rai
-                   WHERE rai.proyecto_id=p.proyecto_id AND rai.revisor_persona_id=%s
+                   WHERE rai.proyecto_id=p.proyecto_id AND %s IN ('administrador_rsu','director_rsu')
+                     AND rai.rol_revisor IN ('administrador_rsu','director_rsu')
                      AND rai.anexo_numero IN (11,12) AND rai.estado='pendiente' AND rai.activo=1
+                     AND rai.revision=w.revision_inicial AND w.estado_flujo='voluntariado_en_evaluacion_inicial'
+                     AND NOT EXISTS (SELECT 1 FROM rsu_project_review_assignment rb WHERE rb.proyecto_id=rai.proyecto_id
+                         AND rb.anexo_numero=rai.anexo_numero AND rb.revision=rai.revision AND rb.activo=1
+                         AND rb.rol_revisor IN ('administrador_rsu','director_rsu') AND rb.estado='aprobado')
                ) AS puede_evaluar_inicial,
                EXISTS (
                    SELECT 1 FROM rsu_project_review_assignment raf
@@ -1033,7 +1127,7 @@ def list_volunteers(user: AuthUser = Depends(get_current_user)):
         LEFT JOIN rsu_volunteer_registration vr ON vr.proyecto_id=p.proyecto_id AND vr.persona_id=rv.persona_id AND vr.es_actual=1
         WHERE {scope}
         GROUP BY p.proyecto_id,p.titulo,p.fecha_inicio,p.fecha_fin,la.codigo,la.nombre,pa.nombre,w.estado_flujo,w.etapa_actual,w.modalidad,w.fecha_limite_subsanacion,pr.nombres,pr.apellidos,rf.facultad,rr.persona_id,
-                 w.actualizado_en,p.fecha_creacion
+                 w.actualizado_en,p.fecha_creacion,w.revision_inicial
         ORDER BY w.actualizado_en DESC,p.fecha_creacion DESC
         """,
         tuple(params),
@@ -1505,56 +1599,12 @@ def _present_initial_records(project_id: str) -> int | None:
 
 async def _notify_initial_submission(project_id: str, revision: int, generated_by: str) -> None:
     project = _project_row(project_id)
-    if _new_flow(project_id):
-        director = _authority('director_rsu')
-        if director and director.get('usuario_id'):
-            await notify_users([str(director['usuario_id'])], notification_type='voluntariado_evaluacion',
-                title='Plan de voluntariado pendiente de evaluación', message=f"Revisa los Anexos 1 y 11 de «{project['titulo']}».",
-                module='Voluntariado', priority='alta', entity_type='voluntariado', entity_id=project_id, project_id=project_id,
-                annex_number=11, event_key=f'voluntariado:{project_id}:plan:r{revision}', generated_by=generated_by, important=True)
-        return
-    project = _project_row(project_id)
-    common = {
-        "notification_type": "voluntariado_presentado",
-        "title": "Voluntariado presentado",
-        "module": "Voluntariado",
-        "priority": "alta",
-        "entity_type": "voluntariado",
-        "entity_id": project_id,
-        "project_id": project_id,
-        "annex_number": 12,
-        "data": {"proyecto_id": project_id, "pantalla": "expediente_voluntariado"},
-        "generated_by": generated_by,
-        "important": True,
-    }
-    await notify_admins(
-        message=f"El voluntariado «{project['titulo']}» completó todos los Anexos 12 y requiere evaluación de los Anexos 1, 11 y 12.",
-        event_key=f"voluntariado:{project_id}:inicial:r{revision}",
-        **common,
-    )
-    director = _authority("director_facultad", str(_responsible(project_id).get("facultad") or ""))
-    if director and director.get("usuario_id"):
-        await notify_users(
-            [str(director["usuario_id"])],
-            message=f"El voluntariado «{project['titulo']}» completó su expediente y requiere su evaluación.",
-            event_key=f"voluntariado:{project_id}:director:inicial:r{revision}",
-            **common,
-        )
-    await notify_project_responsibles(
-        project_id,
-        notification_type="voluntariado_envio_automatico",
-        title="Expediente remitido automáticamente",
-        message=f"El último colaborador completó el Anexo 12. Los Anexos 1, 11 y 12 de «{project['titulo']}» fueron enviados a evaluación.",
-        module="Voluntariado",
-        priority="alta",
-        entity_type="voluntariado",
-        entity_id=project_id,
-        annex_number=12,
-        data={"proyecto_id": project_id, "pantalla": "expediente_voluntariado"},
-        event_key=f"voluntariado:{project_id}:responsable:inicial:r{revision}",
-        generated_by=generated_by,
-        important=True,
-    )
+    annex = 11 if _new_flow(project_id) else 12
+    await notify_admins(notification_type='voluntariado_evaluacion',
+        title='Plan de voluntariado pendiente de evaluación',
+        message=f"Revisa el expediente de «{project['titulo']}». Basta una revisión de RSU.",
+        module='Voluntariado', priority='alta', entity_type='voluntariado', entity_id=project_id, project_id=project_id,
+        annex_number=annex, event_key=f'voluntariado:{project_id}:plan:r{revision}', generated_by=generated_by, important=True)
 
 
 @router.post("/{project_id}/presentar")
@@ -1572,12 +1622,14 @@ async def submit_initial(project_id: str, user: AuthUser = Depends(get_current_u
 
 async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, reviewer: AuthUser) -> dict[str, Any]:
     project = _assert_access(project_id, reviewer)
+    if set(c.clave for c in data.criterios) != set(volunteer_criteria(annex)):
+        raise HTTPException(422, 'Completa todos los criterios correspondientes al anexo, sin añadir otros.')
     assignment = _assignment(project_id, annex, reviewer)
     if not assignment:
-        if annex == 11 and data.resultado == 'aprobado' and _can_retry_initial_memo(project, reviewer):
-            return await _finish_volunteer_approval(project_id, annex, int(project['revision_inicial']), reviewer, project)
         raise HTTPException(status_code=403, detail="No tienes una evaluación pendiente para este expediente.")
-    if annex == 11 and data.resultado == 'aprobado':
+    initial = annex in (11, 12)
+    observations = data.observation_summary(annex)
+    if initial and data.resultado == 'aprobado':
         from app.services.participant_signatures import institutional_signature_path
         institutional_signature_path(_authority('director_rsu'))
     revision = int(assignment.get("revision") or 1)
@@ -1586,26 +1638,35 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
     with get_connection() as conn:
         cur = conn.cursor()
         try:
-            if annex == 11:
-                cur.execute('SELECT estado FROM rsu_project_review_assignment WHERE assignment_id=%s FOR UPDATE', (assignment['assignment_id'],))
-                locked = cur.fetchone()
-                if not locked or locked[0] != 'pendiente':
-                    raise HTTPException(409, 'Esta revisión ya fue atendida. Actualiza el expediente.')
+            # Serializa decisiones sobre la misma revisión, incluso si dos autoridades abren el formulario a la vez.
+            cur.execute('SELECT estado_flujo,revision_inicial,revision_final FROM rsu_volunteer_workflow WHERE proyecto_id=%s FOR UPDATE', (project_id,))
+            workflow = cur.fetchone()
+            allowed = {'voluntariado_en_evaluacion_inicial'} if initial else {'voluntariado_en_evaluacion_final','voluntariado_en_convalidacion'}
+            if not workflow or workflow[0] not in allowed or int(workflow[1 if initial else 2]) != revision:
+                raise HTTPException(409, 'La revisión cambió. Actualiza el expediente.')
+            cur.execute('SELECT estado,activo FROM rsu_project_review_assignment WHERE assignment_id=%s FOR UPDATE', (assignment['assignment_id'],))
+            locked = cur.fetchone()
+            if not locked or locked[0] != 'pendiente' or not locked[1]:
+                raise HTTPException(409, 'Esta revisión ya fue atendida. Actualiza el expediente.')
             cur.execute(
                 """INSERT INTO rsu_annex_evaluation
                    (evaluation_id,proyecto_id,anexo_numero,revision,evaluador_persona_id,criterios_json,total_si,total_no,
                     resultado,observaciones,fecha_limite_subsanacion,rol_revisor,facultad_revisor)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (evaluation_id, project_id, annex, revision, reviewer.persona_id,
-                 json.dumps([{"clave": "revision_documental", "cumple": data.resultado == "aprobado"}], ensure_ascii=False),
-                 1 if data.resultado == "aprobado" else 0, 1 if data.resultado == "observado" else 0,
-                 data.resultado, data.observaciones, deadline, assignment["rol_revisor"], assignment.get("facultad")),
+                 json.dumps([c.model_dump() for c in data.criterios], ensure_ascii=False),
+                 sum(c.cumple for c in data.criterios), sum(not c.cumple for c in data.criterios),
+                 data.resultado, observations, deadline, str(reviewer.rol_sistema).lower() if initial else assignment["rol_revisor"], assignment.get("facultad")),
             )
             cur.execute(
                 """UPDATE rsu_project_review_assignment SET estado=%s,evaluation_id=%s,fecha_revision=NOW(),revisor_persona_id=%s
                    WHERE assignment_id=%s""",
                 (data.resultado, evaluation_id, reviewer.persona_id, assignment["assignment_id"]),
             )
+            if initial:
+                cur.execute("""UPDATE rsu_project_review_assignment SET activo=0
+                    WHERE proyecto_id=%s AND anexo_numero=%s AND revision=%s AND assignment_id<>%s AND estado='pendiente'""",
+                    (project_id, annex, revision, assignment['assignment_id']))
             if data.resultado == "observado":
                 flow = "voluntariado_observado_inicial" if annex in (11, 12) else "voluntariado_observado_final"
                 stage = "subsanacion_inicial" if annex in (11, 12) else "subsanacion_final"
@@ -1633,7 +1694,7 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
             project_id, notification_type="voluntariado_observado", title="Voluntariado observado",
             message=f"El expediente «{project['titulo']}» debe subsanarse hasta el {deadline.strftime('%d/%m/%Y')}.",
             module="Voluntariado", priority="alta", entity_type="voluntariado", entity_id=project_id,
-            annex_number=annex, data={"proyecto_id": project_id, "fecha_limite": deadline.isoformat(), "observaciones": data.observaciones},
+            annex_number=annex, data={"proyecto_id": project_id, "fecha_limite": deadline.isoformat(), "observaciones": observations},
             event_key=f"voluntariado:{project_id}:anexo:{annex}:r{revision}:observado:{assignment['rol_revisor']}",
             generated_by=reviewer.nombre_completo, important=True,
         )
@@ -1641,12 +1702,12 @@ async def _evaluate(project_id: str, annex: int, data: VolunteerEvaluationIn, re
     return await _finish_volunteer_approval(project_id, annex, revision, reviewer, project)
 
 
-def _can_retry_initial_memo(project, user):
-    if str(user.rol_sistema or '').lower() != 'director_rsu' or project.get('estado_flujo') != 'voluntariado_en_evaluacion_inicial':
+def _can_retry_initial_memo(project, user, annex=11):
+    if str(user.rol_sistema or '').lower() not in {'administrador_rsu','director_rsu'} or project.get('estado_flujo') != 'voluntariado_en_evaluacion_inicial':
         return False
-    return bool(fetch_one("""SELECT 1 AS ok FROM rsu_project_review_assignment WHERE proyecto_id=%s AND anexo_numero=11
-         AND revision=%s AND rol_revisor='director_rsu' AND revisor_persona_id=%s AND activo=1 AND estado='aprobado' LIMIT 1""",
-         (project['proyecto_id'],project['revision_inicial'],user.persona_id)))
+    return bool(fetch_one("""SELECT 1 AS ok FROM rsu_project_review_assignment WHERE proyecto_id=%s AND anexo_numero=%s
+         AND revision=%s AND rol_revisor IN ('director_rsu','administrador_rsu') AND activo=1 AND estado='aprobado' LIMIT 1""",
+         (project['proyecto_id'],annex,project['revision_inicial'])))
 
 
 async def _finish_volunteer_approval(project_id, annex, revision, reviewer, project):
@@ -1655,7 +1716,7 @@ async def _finish_volunteer_approval(project_id, annex, revision, reviewer, proj
            WHERE proyecto_id=%s AND anexo_numero=%s AND revision=%s AND activo=1 AND estado='pendiente'""",
         (project_id, annex, revision),
     )
-    if int((pending or {}).get("total") or 0) == 0:
+    if annex in (11,12) or int((pending or {}).get("total") or 0) == 0:
         kind = "aprobacion_inicial" if annex in (11, 12) else "aprobacion_final"
         memo = await run_in_threadpool(_issue_memorandum, project_id, kind, reviewer)
         with get_connection() as conn:
@@ -1670,6 +1731,8 @@ async def _finish_volunteer_approval(project_id, annex, revision, reviewer, proj
                     if cur.rowcount != 1:
                         conn.rollback()
                         return _payload(project_id, reviewer)
+                    cur.execute("""UPDATE rsu_project_review_assignment SET activo=0 WHERE proyecto_id=%s
+                        AND anexo_numero=%s AND revision=%s AND estado='pendiente'""", (project_id,annex,revision))
                     state = "voluntariado_memorandum_inicial"
                 else:
                     cur.execute(
@@ -1705,10 +1768,34 @@ async def evaluate_initial(project_id: str, data: VolunteerEvaluationIn, user: A
     return await _evaluate(project_id, 11 if _new_flow(project_id) else 12, data, user)
 
 
+@router.post("/{project_id}/reintentar-memorandum-inicial")
+@worker_endpoint
+async def retry_initial_memorandum(project_id: str, user: AuthUser = Depends(require_admin)):
+    project = _assert_access(project_id,user)
+    annex = 11 if _new_flow(project_id) else 12
+    if not _can_retry_initial_memo(project,user,annex):
+        raise HTTPException(409, 'No existe una aprobación inicial pendiente de memorándum.')
+    from app.services.participant_signatures import institutional_signature_path
+    institutional_signature_path(_authority('director_rsu'))
+    return await _finish_volunteer_approval(project_id,annex,int(project['revision_inicial']),user,project)
+
+
 @router.post("/{project_id}/iniciar-ejecucion")
 @worker_endpoint
 async def start_execution(project_id: str, data: VolunteerStartIn, user: AuthUser = Depends(get_current_user)):
-    project = _assert_owner(project_id, user)
+    return await _start_volunteer_execution(project_id,data,user,False)
+
+
+@router.post("/{project_id}/adelantar-inicio")
+@worker_endpoint
+async def advance_volunteer_start(project_id: str, data: VolunteerAdvanceIn, user: AuthUser = Depends(require_admin)):
+    return await _start_volunteer_execution(project_id,data,user,True)
+
+
+async def _start_volunteer_execution(project_id, data, user, exceptional=False):
+    if exceptional and str(user.rol_sistema or '').lower() not in {'administrador_rsu','director_rsu'}:
+        raise HTTPException(403, 'Solo Administración o Dirección de RSU puede adelantar el inicio.')
+    project = _assert_access(project_id,user) if exceptional else _assert_owner(project_id,user)
     if project["estado_flujo"] != "voluntariado_memorandum_inicial":
         raise HTTPException(status_code=400, detail="El voluntariado debe contar con el memorándum inicial antes de ejecutarse.")
     if _new_flow(project_id) and any(m.get('estado_anexo12') != 'completado' for m in _members(project_id)):
@@ -1718,18 +1805,36 @@ async def start_execution(project_id: str, data: VolunteerStartIn, user: AuthUse
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            cur.execute('SELECT estado_flujo FROM rsu_volunteer_workflow WHERE proyecto_id=%s FOR UPDATE', (project_id,))
+            row = cur.fetchone()
+            if not row or row[0] != 'voluntariado_memorandum_inicial':
+                raise HTTPException(409, 'La fase cambió. Actualiza el expediente.')
+            cur.execute("""SELECT memorandum_id FROM rsu_volunteer_memorandum WHERE proyecto_id=%s
+                AND tipo='aprobacion_inicial' AND archivo_pdf_url IS NOT NULL AND archivo_pdf_url<>'' LIMIT 1""", (project_id,))
+            if not cur.fetchone():
+                raise HTTPException(409, 'Se requiere el memorándum de aprobación inicial registrado.')
             cur.execute("""UPDATE rsu_volunteer_workflow SET estado_flujo=%s,etapa_actual='ejecucion',modalidad=%s,
                 fecha_inicio_ejecucion=%s WHERE proyecto_id=%s AND estado_flujo='voluntariado_memorandum_inicial'""",
                 (state,data.modalidad,data.fecha_inicio_real or date.today(),project_id))
             if cur.rowcount != 1:
                 raise HTTPException(409, 'La fase del voluntariado cambió. Actualiza el expediente.')
             cur.execute('UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s',(state_id,project_id))
+            if exceptional:
+                cur.execute("""INSERT INTO rsu_workflow_history
+                    (history_id,proyecto_id,etapa_anterior,etapa_nueva,estado_anterior,estado_nuevo,cambiado_por,comentario)
+                    VALUES (%s,%s,'lista_ejecucion','ejecucion','voluntariado_memorandum_inicial',%s,%s,%s)""",
+                    (str(uuid4()),project_id,state,user.persona_id,'Inicio anticipado; inscripciones cerradas. Motivo: '+data.motivo))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
         finally:
             cur.close()
+    if exceptional:
+        await notify_project_responsibles(project_id, notification_type='voluntariado_en_ejecucion',
+            title='Inicio anticipado del voluntariado', message=f"Se cerraron las inscripciones de «{project['titulo']}». Motivo: {data.motivo}",
+            module='Voluntariado', entity_type='voluntariado', entity_id=project_id, priority='alta',
+            event_key=f'voluntariado:{project_id}:inicio_anticipado', generated_by=user.nombre_completo)
     await notify_admins(
         notification_type="voluntariado_en_ejecucion", title="Voluntariado en ejecución",
         message=f"«{project['titulo']}» inició como voluntariado {data.modalidad}.", module="Voluntariado",

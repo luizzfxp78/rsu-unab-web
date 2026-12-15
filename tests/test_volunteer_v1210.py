@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from contextlib import contextmanager
 from typing import Any, Literal
 from uuid import uuid4
-from pydantic import BaseModel, Field, model_validator, ValidationError
+from pydantic import BaseModel, Field, StrictBool, model_validator, ValidationError
 from fastapi import HTTPException
 
 SOURCE = Path(__file__).resolve().parents[1]/'app/api/v1/endpoints/volunteer_workflow.py'
@@ -74,13 +74,13 @@ class WorkflowTests(unittest.TestCase):
     def test_new_and_old(self):
         for content,expected in [({'inscripcion_posterior':True},True),({},False)]:
             self.env['_current_submission']=lambda *a:{'contenido':content};self.assertEqual(self.env['_new_flow']('id'),expected)
-    def test_only_director_assignment(self):
+    def test_shared_initial_assignment(self):
         queries=[];self.env['_authority']=lambda code:{'persona_id':'director'} if code=='director_rsu' else None
         self.env['_assign_reviewers'](SimpleNamespace(execute=lambda q,p:queries.append((q,p))),'id',11,1,external=False)
         self.assertEqual(len(queries),1);self.assertIn("'director_rsu'",queries[0][0]);self.assertEqual(queries[0][1][-1],'director')
         self.env['fetch_one']=lambda *a:{'ok':True}
         self.assertIsNone(self.env['_assignment']('id',11,self.user))
-        self.assertIsNone(self.env['_assignment']('id',11,SimpleNamespace(persona_id='admin',rol_sistema='administrador_rsu')))
+        self.assertTrue(self.env['_assignment']('id',11,SimpleNamespace(persona_id='admin',rol_sistema='administrador_rsu')))
         self.assertTrue(self.env['_assignment']('id',11,SimpleNamespace(persona_id='director',rol_sistema='director_rsu')))
     def test_available_only_new_approved(self):
         import json

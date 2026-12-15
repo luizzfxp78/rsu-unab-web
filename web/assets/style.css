@@ -48,3 +48,8 @@ body:has(#profile-layer) #toast{bottom:120px}
 .tr-progress.complete strong{color:#065f46}
 .tr-progress.complete .tr-ring{background:conic-gradient(#059669 var(--pct),#d1fae5 0)}
 .tr-progress.complete .tr-ring span{background:#ecfdf5;color:#065f46}
+
+/* V12.11 — datos registrados del voluntariado en una sola columna */
+.volunteer-evaluation .registered-summary>div,.volunteer-evaluation .eval-project-grid{grid-template-columns:minmax(0,1fr)}
+.volunteer-evaluation .eval-source .volunteer-eval-values{display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
+.volunteer-evaluation .eval-source .volunteer-eval-values>div{display:block;white-space:pre-wrap}
