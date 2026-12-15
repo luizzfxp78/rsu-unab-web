@@ -901,6 +901,12 @@ def _fill_annex4(document: Document, project: dict[str, Any], temp_dir: Path) ->
         _clear_paragraph(last)
 
 
+def _exact_person_signature(files, person_id):
+    if not person_id:
+        return None
+    return next((r for r in files if str(r.get("persona_firmante_id") or "") == str(person_id)), None)
+
+
 def _fill_annex5(document: Document, project: dict[str, Any], temp_dir: Path) -> None:
     data = _annex(project, 5)
     responsible = _responsible(project)
@@ -924,16 +930,13 @@ def _fill_annex5(document: Document, project: dict[str, Any], temp_dir: Path) ->
     _set_cell(table.cell(22, 0), f"Fecha de envío del informe de Avance: {_date(data.get('fecha_envio') or '')}", size=7.2)
     signers = _team_signers(project)
     files = _signature_files(project, 5)
-    used: set[str] = set()
     for index in range(2):
         signer = signers[index] if index < len(signers) else {"name": "", "role": ""}
-        record = _select_signature(files, used, person_id=signer.get("person_id"), keywords=signer.get("keywords") or [])
-        if record:
-            used.add(str(record.get("workflow_file_id") or ""))
+        record = _exact_person_signature(files, signer.get("person_id"))
         _fill_signature_cell(document.tables[1].cell(0, index), name=str(signer.get("name") or ""), role=str(signer.get("role") or ""), record=record, temp_dir=temp_dir, key=f"5_{index}")
     if len(signers) > 2:
         paragraph = document.paragraphs[-1]
-        record = _select_signature(files, used, person_id=signers[2].get("person_id"), keywords=signers[2].get("keywords") or [])
+        record = _exact_person_signature(files, signers[2].get("person_id"))
         _clear_paragraph(paragraph)
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
         if record:
@@ -1026,17 +1029,9 @@ def _fill_annex6(document: Document, project: dict[str, Any], temp_dir: Path) ->
 
     signers = _team_signers(project)
     files = _signature_files(project, 6)
-    used: set[str] = set()
     for index in range(2):
         signer = signers[index] if index < len(signers) else {"name": "", "role": ""}
-        record = _select_signature(
-            files,
-            used,
-            person_id=signer.get("person_id"),
-            keywords=signer.get("keywords") or [],
-        )
-        if record:
-            used.add(str(record.get("workflow_file_id") or ""))
+        record = _exact_person_signature(files, signer.get("person_id"))
         _fill_signature_cell(
             document.tables[1].cell(0, index),
             name=str(signer.get("name") or ""),
@@ -1046,12 +1041,7 @@ def _fill_annex6(document: Document, project: dict[str, Any], temp_dir: Path) ->
             key=f"6_{index}",
         )
     if len(signers) > 2:
-        record = _select_signature(
-            files,
-            used,
-            person_id=signers[2].get("person_id"),
-            keywords=signers[2].get("keywords") or [],
-        )
+        record = _exact_person_signature(files, signers[2].get("person_id"))
         _fill_signature_paragraph(
             document.paragraphs[-1],
             name=str(signers[2].get("name") or ""),
@@ -1313,11 +1303,126 @@ def _append_annex5_evidence_pages(pdf_path: Path, project: dict[str, Any]) -> No
         return
 
 
+def _report_collaborators(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only collaborators of this project, not the responsible or co-responsibles."""
+    return [p for p in _team(project) if str(p.get("rol") or "").strip().lower() == "colaborador"]
+
+
+def _report_collaborator_records(project, annex_number):
+    """Relevant signatures only; no profile lookup or cross-person fallback."""
+    ids = {str(p["persona_id"]) for p in _report_collaborators(project) if p.get("persona_id")}
+    records = []
+    for item in project.get("_archivos_pdf") or []:
+        if str(item.get("persona_firmante_id") or "") not in ids:
+            continue
+        if str(item.get("anexo_numero")) not in {"2", str(annex_number)}:
+            continue
+        if "firma" not in f"{item.get('proposito') or ''} {item.get('etiqueta') or ''}".lower():
+            continue
+        records.append(item)
+    return records
+
+
+def _append_report_collaborators(pdf_path: Path, project: dict[str, Any], annex_number: int) -> None:
+    """Add the collaborator roster as the last pages, after any evidence.
+
+    Reuse only signatures already associated with this person in this project.
+    Prefer a signature from this report, then the initial Annex 2. Missing
+    fields remain explicit; personal email/DNI are never used as substitutes.
+    """
+    from xml.sax.saxutils import escape
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Image as PDFImage, LongTable, Paragraph, SimpleDocTemplate, TableStyle
+
+    people = _report_collaborators(project)
+    records = _report_collaborator_records(project, annex_number)
+    # The endpoint returns most recent first; make the order explicit for other callers.
+    records.sort(key=lambda r: str(r.get("fecha_subida") or ""), reverse=True)
+    body = ParagraphStyle("collaborator", fontName="Helvetica", fontSize=9, leading=11,
+                          alignment=TA_CENTER, splitLongWords=True, spaceAfter=0, spaceBefore=0)
+    name_style = ParagraphStyle("collaborator_name", parent=body, alignment=TA_LEFT)
+    header = ParagraphStyle("collaborator_header", parent=body, fontName="Helvetica-Bold", fontSize=9, leading=11)
+
+    def para(value, style=body):
+        text = str(value or "No registrado")
+        return Paragraph(escape(text).replace("\n", "<br/>"), style)
+
+    headers = ["APELLIDOS Y NOMBRES", "CORREO INSTITUCIONAL", "CÓDIGO DE ESTUDIANTE", "N° DNI DEL ESTUDIANTE", "FIRMA"]
+    with tempfile.TemporaryDirectory(prefix="rsu_colaboradores_") as temp_name:
+        temp_dir = Path(temp_name)
+        rows = [[para(h, header) for h in headers]]
+        for i, person in enumerate(people):
+            person_id = str(person.get("persona_id") or "")
+            signature = para("Firma no disponible")
+            if person_id:
+                candidates = [r for r in records if str(r.get("persona_firmante_id") or "") == person_id]
+                # A specific report signature takes precedence over Annex 2.
+                candidates.sort(key=lambda r: str(r.get("anexo_numero")) != str(annex_number))
+                for record in candidates:
+                    prepared = _prepare_signature_image(record.get("archivo_url") or "", temp_dir, f"colaborador_{i}")
+                    if prepared:
+                        signature = PDFImage(str(prepared), width=94, height=28.2)
+                        break
+            rows.append([para(person.get("apellidos_nombres") or person.get("nombre_completo"), name_style),
+                         para(person.get("email_institucional")), para(person.get("codigo_estudiante")),
+                         para(person.get("dni")), signature])
+        if not people:
+            rows.append([para("No hay colaboradores registrados", name_style), "", "", "", ""])
+        appendix = temp_dir / "colaboradores.pdf"
+        width, height = A4
+        margin = 27
+        usable = width - 2 * margin - 12  # frame padding (6 pt on each side)
+        table = LongTable(rows, colWidths=[usable * p for p in (.24, .23, .16, .15, .22)],
+                          repeatRows=1, splitByRow=1, hAlign="CENTER")
+        rules = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9D9D9")),
+                 ("GRID", (0, 0), (-1, -1), .65, colors.HexColor("#444444")),
+                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                 ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                 ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]
+        if not people:
+            rules.append(("SPAN", (0, 1), (-1, 1)))
+        table.setStyle(TableStyle(rules))
+        doc = SimpleDocTemplate(str(appendix), pagesize=A4, leftMargin=margin, rightMargin=margin,
+                                topMargin=80, bottomMargin=45, title=f"Anexo {annex_number} - Colaboradores")
+
+        def page_header(canvas, doc):
+            canvas.setFont("Helvetica", 9)
+            canvas.drawCentredString(width / 2, height - 30, "DIRECCIÓN DE RESPONSABILIDAD SOCIAL UNIVERSITARIA")
+            canvas.setFont("Helvetica-Bold", 12)
+            canvas.drawCentredString(width / 2, height - 55, "COLABORADORES DEL PROYECTO DE RSU")
+            canvas.setFont("Helvetica", 8)
+            canvas.drawString(margin, 27, f"Anexo N° {annex_number} - Registro de colaboradores")
+            canvas.drawRightString(width - margin, 27, f"Hoja {doc.page}")
+
+        doc.build([table], onFirstPage=page_header, onLaterPages=page_header)
+        # Write beside the output so replacing it is atomic on the same filesystem.
+        merged = pdf_path.with_name(f".{pdf_path.name}.{uuid4().hex}.colaboradores.tmp")
+        try:
+            writer = PdfWriter()
+            writer.append(str(pdf_path))
+            writer.append(str(appendix))
+            with merged.open("wb") as stream:
+                writer.write(stream)
+            writer.close()
+            merged.replace(pdf_path)
+        finally:
+            merged.unlink(missing_ok=True)
+
+
 def _postprocess_official_pdf(pdf_path: Path, project: dict[str, Any], annex_number: int) -> None:
     # Las firmas del Anexo 2 ya se insertan dentro del DOCX oficial. Volver a
     # estamparlas sobre el PDF las duplicaba y desordenaba.
+    if annex_number in {5, 6}:
+        _trim_trailing_blank_pages(pdf_path)
     if annex_number == 5:
         _append_annex5_evidence_pages(pdf_path, project)
+    if annex_number in {5, 6}:
+        _append_report_collaborators(pdf_path, project, annex_number)
 
 
 def _trim_trailing_blank_pages(pdf_path: Path) -> None:

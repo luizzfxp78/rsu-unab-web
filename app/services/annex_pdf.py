@@ -30,6 +30,7 @@ from reportlab.platypus import (
 from app.services.official_annex_pdf import (
     TEMPLATE_NAMES,
     _annex2_signing_members,
+    _report_collaborator_records,
     generate_official_annex_pdf,
     official_annex_template_path,
 )
@@ -130,6 +131,13 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
             "equipo",
         )
     }
+    # These extra fields are used only in the collaborator appendix. Keep
+    # fingerprints of other annexes compatible with previous versions.
+    if annex_number not in {5, 6} and isinstance(relevant_project.get("equipo"), list):
+        relevant_project["equipo"] = [
+            {k: v for k, v in person.items() if k not in {"apellidos_nombres", "email_institucional", "codigo_estudiante"}}
+            if isinstance(person, dict) else person for person in relevant_project["equipo"]
+        ]
     relevant_project["anexos"] = selected_annexes
     if annex_number in {4, 7}:
         relevant_project["evaluaciones"] = [
@@ -141,6 +149,8 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
 
     signer_ids = {str(person["persona_id"]) for person in _annex2_signing_members(project)
                   if person.get("persona_id")} if annex_number == 2 else set()
+    report_initial_ids = {id(r) for r in _report_collaborator_records(project, annex_number)
+                          if str(r.get("anexo_numero")) == "2"} if annex_number in {5, 6} else set()
     file_rows: list[dict[str, Any]] = []
     for item in project.get("_archivos_pdf") or []:
         if not isinstance(item, dict):
@@ -150,7 +160,7 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
             item_annex_number = int(item_annex) if item_annex is not None else None
         except (TypeError, ValueError):
             item_annex_number = None
-        if item_annex_number not in related_annexes:
+        if item_annex_number not in related_annexes and id(item) not in report_initial_ids:
             continue
         if (annex_number == 2
                 and "firma" in f"{item.get('proposito') or ''} {item.get('etiqueta') or ''}".lower()
@@ -172,7 +182,7 @@ def annex_pdf_fingerprint(project: dict[str, Any], annex_number: int) -> str:
         row["archivo"] = _file_signature(item.get("archivo_url"))
         file_rows.append(row)
     payload = {
-        "cache_version": _ANNEX_CACHE_VERSION + ("-v129-layout" if annex_number in {2, 3} else "") + ("-v1212-signers" if annex_number == 2 else ""),
+        "cache_version": _ANNEX_CACHE_VERSION + ("-v129-layout" if annex_number in {2, 3} else "") + ("-v1212-signers" if annex_number == 2 else "") + ("-v1213-collaborators" if annex_number in {5, 6} else ""),
         "annex_number": annex_number,
         "template_name": TEMPLATE_NAMES.get(annex_number),
         "template": _file_signature(template),

@@ -957,8 +957,11 @@ def _team_details(project_id: str) -> list[dict[str, Any]]:
     return fetch_all(
         """
         SELECT rp.persona_id, CONCAT(p.nombres,' ',p.apellidos) AS nombre_completo, p.dni,
+               CONCAT_WS(' ',p.apellidos,p.nombres) AS apellidos_nombres,
                cr.nombre AS rol, rp.horas_semanales, rp.horas_acumuladas,
                COALESCE(c.email_institucional,c.email_personal,'') AS correo,
+               COALESCE(c.email_institucional,'') AS email_institucional,
+               e.codigo_estudiante AS codigo_estudiante,
                COALESCE(c.telefono,'') AS telefono,
                COALESCE(da_d.carrera, da_e.carrera, da_a.carrera, ap.facultad, a.area, '') AS escuela,
                COALESCE(da_d.facultad, da_e.facultad, da_a.facultad, ap.facultad, a.area, '') AS facultad,
