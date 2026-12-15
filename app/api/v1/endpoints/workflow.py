@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, Response
+from app.services.download_filenames import project_download_filename
 
 from app.api.deps import get_current_user, require_admin
 from app.api.v1.endpoints.project_lifecycle import _add_business_days
@@ -1043,4 +1044,4 @@ def download_project_pdf(project_id: str, user: AuthUser = Depends(get_current_u
     output = Path(settings.upload_dir).resolve().parent / "generated_pdfs_private" / f"anexos_1_2_{project_id}.pdf"
     generate_annexes_pdf(output, pdf_data)
     safe_title = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(data.get("titulo") or "proyecto"))[:80]
-    return FileResponse(path=output, media_type="application/pdf", filename=f"{safe_title}-anexo-1-2.pdf")
+    return FileResponse(path=output, media_type="application/pdf", filename=project_download_filename(project_id, ".pdf", "anexos-1-2"))

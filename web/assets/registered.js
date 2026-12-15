@@ -12,6 +12,7 @@ function registeredForm(detail,kind,isNew,path,prefill,stored){let locked={},dat
  if(step==='anexo-5')data={...annexData(d,5),...data,...locked};
  if(step==='anexo-6'){lock('facultad',locked.facultad||'Universidad Nacional de Barranca');lock('escuela_profesional',locked.escuela_profesional||'No especificada');data={...closure,...data,...locked};data.actividades_semanales={...annexData(d,5).actividades_semanales,...data.actividades_semanales};}
  if(['anexo-10','anexo-13'].includes(step)){data={...plan,...closure,...data,...locked};if(!data.fecha_inicio&&(p.fecha_inicio_ejecucion||p.fecha_inicio))data.fecha_inicio=date(p.fecha_inicio_ejecucion||p.fecha_inicio);if(!data.fecha_fin&&p.fecha_fin)data.fecha_fin=date(p.fecha_fin);lock('fecha_inicio',p.fecha_inicio_ejecucion?date(p.fecha_inicio_ejecucion):null);if(step==='anexo-10')lock('lugar_entorno',plan.lugar_entorno||p.lugar_ejecucion);else for(const k of ['beneficiario_institucion','beneficiario_facultad','beneficiario_escuela'])lock(k,plan[k]);if(step==='anexo-10'&&!data.evidencias_descripcion)data.evidencias_descripcion=closure.evidencias;}
+ if(step==='acta-resolutiva'){lock('vicepresidente_nombre',d.memorandum?.vicepresidente_nombre);}
  if(step==='iniciar-ejecucion'&&p.fecha_inicio){data.fecha_inicio??=date(p.fecha_inicio);data.fecha_inicio_real??=date(p.fecha_inicio)}
  if(step==='anexo-12')lock('persona_id',user.persona_id);
  return {data,locked,summary};}

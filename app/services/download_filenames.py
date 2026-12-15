@@ -43,3 +43,19 @@ def certificate_download_filename(person_name: Any, project_name: Any) -> str:
 def ensure_pdf_filename(filename: str) -> str:
     path = Path(filename)
     return filename if path.suffix.lower() == ".pdf" else f"{filename}.pdf"
+
+
+def project_download_filename(project_id, extension='.pdf', document=None):
+    from app.db.mysql import fetch_one
+    from app.api.v1.endpoints.project_lifecycle import _project_faculty
+    row = fetch_one("""SELECT p.titulo, pa.nombre AS periodo_academico FROM proyecto p
+        LEFT JOIN periodo_academico pa ON pa.periodo_academico_id=p.periodo_academico_id
+        WHERE p.proyecto_id=%s""", (project_id,)) or {}
+    title = safe_filename_component(row.get('titulo'), 'expediente', max_length=90)
+    faculty = safe_filename_component(_project_faculty(project_id), 'facultad_no_registrada', max_length=55)
+    period = safe_filename_component(row.get('periodo_academico'), 'periodo_no_registrado', max_length=20)
+    suffix = '-' + safe_filename_component(document, 'documento', max_length=45) if document else ''
+    ext = Path('archivo' + str(extension)).suffix.lower()
+    if not re.fullmatch(r'\.[a-z0-9]{1,10}', ext):
+        ext = '.bin'
+    return f'{title}-{faculty}-{period}{suffix}{ext}'

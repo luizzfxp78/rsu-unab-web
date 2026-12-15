@@ -28,7 +28,7 @@ _notification_task: asyncio.Task | None = None
 
 app = FastAPI(
     title=settings.app_name,
-    version="12.2.0",
+    version="12.7.0",
     docs_url=None if settings.app_env.lower() == "production" else "/docs",
     redoc_url=None if settings.app_env.lower() == "production" else "/redoc",
     description="Servidor REST + WebSocket para la intranet web RSU UNAB.",
@@ -144,7 +144,7 @@ from pydantic import BaseModel, Field, ConfigDict
 from app.api.deps import get_current_user
 from app.schemas.auth import AuthUser
 from app.db.mysql import fetch_all, fetch_one, execute
-from app.services.download_filenames import certificate_download_filename
+from app.services.download_filenames import certificate_download_filename, project_download_filename
 
 
 @app.get(settings.api_prefix + "/web/perfil-certificados")
@@ -210,7 +210,7 @@ def web_update_contact(data: OwnContactUpdate, user: AuthUser = Depends(get_curr
 
 @app.get(settings.api_prefix + "/web/perfil/certificados/{certificate_id}/descargar")
 def web_download_own_certificate(certificate_id: str, user: AuthUser = Depends(get_current_user)):
-    row = fetch_one("""SELECT c.archivo_url,p.titulo FROM certificado c
+    row = fetch_one("""SELECT c.archivo_url,c.proyecto_id,p.titulo FROM certificado c
         JOIN proyecto p ON p.proyecto_id=c.proyecto_id JOIN catalogo_estado ce ON ce.catalogo_estado_id=c.estado_id
         WHERE c.certificado_id=%s AND c.persona_id=%s AND LOWER(ce.nombre)='emitido'""", (certificate_id,user.persona_id))
     if not row or not row.get("archivo_url"):
@@ -222,4 +222,4 @@ def web_download_own_certificate(certificate_id: str, user: AuthUser = Depends(g
              (settings.private_storage_dir.resolve() / 'voluntariados').resolve()]
     if not any(path.is_relative_to(root) for root in roots) or not path.is_file() or path.suffix.lower() != '.pdf':
         raise HTTPException(404,"No se encontró el PDF. Solicite a RSU recuperar el archivo original.")
-    return FileResponse(path,filename=certificate_download_filename(user.nombre_completo,row['titulo']),media_type='application/pdf')
+    return FileResponse(path,filename=project_download_filename(str(row['proyecto_id']), '.pdf', 'certificado'),media_type='application/pdf')

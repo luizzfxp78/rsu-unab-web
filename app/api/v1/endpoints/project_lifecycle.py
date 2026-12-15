@@ -39,7 +39,7 @@ from app.schemas.project_lifecycle import (
 from app.services.annex_pdf import annex_pdf_fingerprint, ensure_annex_pdf_cached
 from app.services.memorandum_service import generate_certificate_memorandum, generate_memorandum
 from app.services.certificate_pdf import generate_certificate_pdfs_batch
-from app.services.download_filenames import certificate_download_filename
+from app.services.download_filenames import certificate_download_filename, project_download_filename
 from app.services.websocket_manager import ws_manager
 from app.services.notification_service import (
     notify_admins,
@@ -545,8 +545,7 @@ async def _issue_memorandum(project_id: str, emitted_by: AuthUser) -> dict[str, 
                  responsible["persona_id"],vice.get("persona_id"),director.get("persona_id"),str(docx_path),
                  str(pdf_path) if pdf_path else None,emitted_by.persona_id),
             )
-            cur.execute("UPDATE rsu_project_workflow SET fecha_acta_resolutiva=NOW() WHERE proyecto_id=%s", (project_id,))
-            _set_workflow(cur, project_id, "inicio_ejecucion", "memorandum_emitido", emitted_by.persona_id, None, "Memorándum de aprobación emitido")
+            _set_workflow(cur, project_id, "pendiente_acta", "memorandum_emitido", emitted_by.persona_id, None, "Memorándum de aprobación emitido")
             conn.commit()
         except Exception:
             conn.rollback()
@@ -560,7 +559,7 @@ async def _issue_memorandum(project_id: str, emitted_by: AuthUser) -> dict[str, 
         recipients,
         notification_type="memorandum_emitido",
         title="Memorándum de aprobación emitido",
-        message=f"Se emitió el {number} para el {str(project.get('tipo_proyecto') or 'proyecto').lower()} «{project.get('titulo')}». El responsable ya puede iniciar la ejecución.",
+        message=f"Se emitió el {number} para el {str(project.get('tipo_proyecto') or 'proyecto').lower()} «{project.get('titulo')}». El inicio de ejecución queda pendiente del registro del acto resolutivo.",
         module="Módulo de Proyectos",
         priority="alta",
         entity_type="memorandum",
@@ -597,7 +596,7 @@ def _final_memorandum_context(project_id: str, user: AuthUser) -> dict[str, Any]
     if not responsible:
         raise HTTPException(status_code=400, detail="No se encontró al responsable del proyecto.")
     vice = _authority_by_role("vicepresidente_academico")
-    director = _authority_by_role("director_rsu") or _authority_by_role("administrador_rsu")
+    director = _authority_by_role("director_rsu")
     if not vice:
         raise HTTPException(status_code=400, detail="Registra un Vicepresidente académico activo antes de aprobar el Anexo 7.")
     if not director:
@@ -1120,9 +1119,9 @@ def _serialize(project_id: str, user: AuthUser) -> dict[str, Any]:
         FROM certificado c
         INNER JOIN persona p ON p.persona_id=c.persona_id
         INNER JOIN catalogo_estado ce ON ce.catalogo_estado_id=c.estado_id
-        WHERE c.proyecto_id=%s ORDER BY p.apellidos,p.nombres
+        WHERE c.proyecto_id=%s AND c.persona_id=%s ORDER BY p.apellidos,p.nombres
         """,
-        (project_id,),
+        (project_id, user.persona_id),
     )
     review_annex = 7 if str(project.get("etapa_actual") or "") == "evaluacion_final" else 4
     review_assignment = _review_assignment_for_user(project_id, user, review_annex)
@@ -1897,12 +1896,34 @@ async def evaluate_annex4(project_id: str, data: AnnexEvaluationIn, reviewer: Au
 @worker_endpoint
 async def register_resolution(project_id: str, data: ResolutionActIn, admin: AuthUser = Depends(require_admin)):
     project = _assert_access(project_id, admin, admin_only=True)
-    if str(project.get("etapa_actual")) != "pendiente_acta":
+    if str(project.get("etapa_actual")) not in {"pendiente_acta", "inicio_ejecucion"} or str(project.get("estado_flujo")) not in {"pendiente_acta", "memorandum_emitido", "listo_ejecucion"}:
         raise HTTPException(status_code=400, detail="El proyecto no está pendiente de acto resolutivo.")
+    if not fetch_one("SELECT 1 FROM rsu_project_memorandum WHERE proyecto_id=%s", (project_id,)):
+        raise HTTPException(400, "Primero debe emitirse el memorándum de aprobación.")
+    if fetch_one("SELECT 1 FROM rsu_resolution_act WHERE proyecto_id=%s", (project_id,)):
+        raise HTTPException(409, "El acto resolutivo ya está registrado.")
+    if data.archivo.workflow_file_id:
+        raise HTTPException(400, "Adjunta el documento del acto resolutivo, no una referencia a otro archivo.")
+    content, extension = _validate_encoded_file(data.archivo)
+    if not content or (extension == ".pdf" and not content.startswith(b"%PDF-")):
+        raise HTTPException(400, "El documento del acto resolutivo está vacío o no es un PDF válido.")
+    if extension != ".pdf":
+        from app.services.signature_images import optimize_signature
+        try:
+            optimize_signature(content, data.archivo.filename)
+        except ValueError as exc:
+            raise HTTPException(400, f"Imagen del acto resolutivo no válida: {exc}") from exc
     file_id = _store_file(project_id, None, "acta_resolutiva", data.archivo, admin.persona_id)
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            cur.execute("SELECT etapa_actual,estado_flujo FROM rsu_project_workflow WHERE proyecto_id=%s FOR UPDATE", (project_id,))
+            locked = cur.fetchone()
+            if not locked or locked[0] not in {"pendiente_acta", "inicio_ejecucion"} or locked[1] not in {"pendiente_acta", "memorandum_emitido", "listo_ejecucion"}:
+                raise HTTPException(409, "La fase del proyecto cambió. Actualiza el expediente.")
+            cur.execute("SELECT resolution_id FROM rsu_resolution_act WHERE proyecto_id=%s", (project_id,))
+            if cur.fetchone():
+                raise HTTPException(409, "El acto resolutivo ya está registrado.")
             cur.execute(
                 """
                 INSERT INTO rsu_resolution_act
@@ -1919,9 +1940,12 @@ async def register_resolution(project_id: str, data: ResolutionActIn, admin: Aut
             cur.execute("UPDATE rsu_project_workflow SET fecha_acta_resolutiva=NOW() WHERE proyecto_id=%s", (project_id,))
             _set_workflow(cur, project_id, "inicio_ejecucion", "listo_ejecucion", admin.persona_id, None, "Acto resolutivo registrado")
             conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
         except Exception as exc:
             conn.rollback()
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="No se pudo registrar el acto resolutivo.") from exc
         finally:
             cur.close()
     responsible_user = fetch_one("""
@@ -1967,7 +1991,7 @@ def download_memorandum(project_id: str, formato: str = "pdf", user: AuthUser = 
     media = "application/pdf" if path.suffix.lower() == ".pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     project_row = fetch_one("SELECT titulo FROM proyecto WHERE proyecto_id=%s", (project_id,)) or {}
     safe_title = _safe_filename_component(project_row.get("titulo"))
-    return FileResponse(path, media_type=media, filename=f"{safe_title}-memorandum_aprobacion{path.suffix.lower()}")
+    return FileResponse(path, media_type=media, filename=project_download_filename(project_id, path.suffix, "memorandum_aprobacion"))
 
 
 @router.get("/proyectos/{project_id}/memorandum-certificacion")
@@ -1993,7 +2017,7 @@ def download_certificate_memorandum(
     media = "application/pdf" if path.suffix.lower() == ".pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     project_row = fetch_one("SELECT titulo FROM proyecto WHERE proyecto_id=%s", (project_id,)) or {}
     safe_title = _safe_filename_component(project_row.get("titulo"))
-    return FileResponse(path, media_type=media, filename=f"{safe_title}-memorandum_aprobacion_final{path.suffix.lower()}")
+    return FileResponse(path, media_type=media, filename=project_download_filename(project_id, path.suffix, "memorandum_aprobacion_final"))
 
 
 @router.post("/proyectos/{project_id}/iniciar-ejecucion")
@@ -2011,6 +2035,8 @@ async def start_execution(project_id: str, data: StartExecutionIn, user: AuthUse
         and str(project.get("estado_flujo")) in {"en_ejecucion", "monitoreo"}
     ):
         return _serialize(project_id, user)
+    if str(project.get("etapa_actual")) in {"pendiente_acta", "inicio_ejecucion"} and not fetch_one("SELECT 1 FROM rsu_resolution_act WHERE proyecto_id=%s", (project_id,)):
+        raise HTTPException(400, "Registra el acto resolutivo antes de iniciar la ejecución.")
     if str(project.get("etapa_actual")) != "inicio_ejecucion":
         raise HTTPException(status_code=400, detail="El proyecto aún no está habilitado para iniciar ejecución.")
     start = data.fecha_inicio or date.today()
@@ -2662,7 +2688,7 @@ async def issue_certificates(
     elif stage != "certificacion":
         raise HTTPException(status_code=400, detail="El proyecto aún no está listo para certificación.")
     vice = _authority_by_role("vicepresidente_academico")
-    director = _authority_by_role("director_rsu") or _authority_by_role("administrador_rsu")
+    director = _authority_by_role("director_rsu")
     if not vice:
         raise HTTPException(status_code=400, detail="Registra un Vicepresidente académico activo antes de emitir los certificados.")
     if not director:
@@ -2670,28 +2696,8 @@ async def issue_certificates(
 
     emitted = data.fecha_emision or date.today()
     state_emitted = _state_id("certificado", "emitido")
-    signature_path: Path | None = None
-    if data.firma_director is not None:
-        signature_extension = Path(data.firma_director.filename).suffix.lower()
-        if signature_extension not in {".png", ".jpg", ".jpeg", ".webp"}:
-            raise HTTPException(status_code=400, detail="La firma del director debe adjuntarse como imagen PNG, JPG o WEBP.")
-        signature_file_id = _store_file(project_id, 14, "firma_director", data.firma_director, admin.persona_id)
-        signature_record = fetch_one(
-            "SELECT archivo_url FROM rsu_workflow_file WHERE workflow_file_id=%s",
-            (signature_file_id,),
-        )
-        signature_path = _resolve_database_path((signature_record or {}).get("archivo_url"))
-    else:
-        registered_signature = str(director.get("firma_url") or "") or _director_signature(
-            project_id, str(director.get("persona_id") or "")
-        )
-        if registered_signature:
-            signature_path = _resolve_database_path(registered_signature)
-    if signature_path is None or not signature_path.is_file():
-        raise HTTPException(
-            status_code=400,
-            detail="No se encontró una firma institucional válida. Regístrala en Roles y autoridades o adjunta una imagen.",
-        )
+    from app.services.participant_signatures import institutional_signature_path
+    signature_path = institutional_signature_path(director)
 
     # El segundo memorándum se emite al aprobar el Anexo 7. Para proyectos
     # anteriores, se recupera o genera aquí de forma idempotente.
@@ -2959,7 +2965,7 @@ def download_annex_pdf(
     )
     return FileResponse(
         output,
-        filename=f"{_safe_filename_component(project.get('titulo'))}-anexo-{annex_number}.pdf",
+        filename=project_download_filename(project_id, ".pdf", f"anexo-{annex_number}"),
         media_type="application/pdf",
         headers=response_headers,
     )
@@ -2979,8 +2985,8 @@ def download_complete_expedient(project_id: str, user: AuthUser = Depends(get_cu
     pdf_dir = base / "pdf_generados"
     bundle_dir = base / "expediente"
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    safe_title = _safe_filename_component(project.get("titulo"))
-    zip_path = bundle_dir / f"{safe_title}-documentacion.zip"
+    safe_title = Path(project_download_filename(project_id, ".zip")).stem
+    zip_path = bundle_dir / f"{safe_title}-documentacion-{user.persona_id}-{uuid4().hex}.zip"
     available = sorted(int(value) for value in (project.get("anexos") or {}).keys())
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for annex_number in available:
@@ -3001,6 +3007,12 @@ def download_complete_expedient(project_id: str, user: AuthUser = Depends(get_cu
                     detail="El memorándum está registrado, pero su PDF no está disponible. Configura LibreOffice y vuelve a emitir o regenerar el documento.",
                 )
             archive.write(memo_pdf, arcname=f"{safe_title}-memorandum_aprobacion.pdf")
+        act = project.get("acta_resolutiva") or {}
+        if act.get("workflow_file_id"):
+            act_file = fetch_one("SELECT archivo_url FROM rsu_workflow_file WHERE workflow_file_id=%s AND proyecto_id=%s", (act["workflow_file_id"], project_id))
+            act_path = restore((act_file or {}).get("archivo_url"))
+            if act_path.is_file():
+                archive.write(act_path, arcname=f"{safe_title}-acto_resolutivo{act_path.suffix}")
         certificate_memorandum = project.get("memorandum_certificacion") or {}
         if certificate_memorandum:
             certificate_memo_pdf = _resolve_database_path(certificate_memorandum.get("archivo_pdf_url"))
@@ -3013,15 +3025,13 @@ def download_complete_expedient(project_id: str, user: AuthUser = Depends(get_cu
             """SELECT c.certificado_id,c.archivo_url,c.codigo_verificacion,
                       CONCAT(p.nombres,' ',p.apellidos) AS nombre_completo
                FROM certificado c INNER JOIN persona p ON p.persona_id=c.persona_id
-               WHERE c.proyecto_id=%s ORDER BY p.apellidos,p.nombres""",
-            (project_id,),
+               WHERE c.proyecto_id=%s AND c.persona_id=%s ORDER BY p.apellidos,p.nombres""",
+            (project_id, user.persona_id),
         )
         for certificate in certificates:
             certificate_path = _resolve_database_path(certificate.get("archivo_url"))
             if certificate_path.exists():
-                certificate_name = certificate_download_filename(
-                    certificate.get("nombre_completo"), project.get("titulo")
-                )
+                certificate_name = f"{safe_title}-certificado.pdf"
                 archive.write(
                     certificate_path,
                     arcname=f"Certificados/{certificate_name}",
@@ -3036,8 +3046,8 @@ def download_complete_expedient(project_id: str, user: AuthUser = Depends(get_cu
             f"CERTIFICADOS INDIVIDUALES: {len(certificates)}\n"
         )
         archive.writestr("INDICE_EXPEDIENTE.txt", manifest.encode("utf-8"))
-    persist(zip_path)
-    return FileResponse(zip_path, filename=f"{safe_title}-documentacion.zip", media_type="application/zip")
+    from starlette.background import BackgroundTask
+    return FileResponse(zip_path, filename=project_download_filename(project_id, ".zip", "expediente"), media_type="application/zip", background=BackgroundTask(zip_path.unlink, missing_ok=True))
 
 
 @router.get("/archivos/{file_id}/descargar")
@@ -3049,7 +3059,7 @@ def download_workflow_file(file_id: str, user: AuthUser = Depends(get_current_us
     path = _resolve_database_path(row["archivo_url"])
     if not path.exists():
         raise HTTPException(status_code=404, detail="El archivo físico no existe.")
-    return FileResponse(path, filename=row["nombre_archivo"], media_type=row.get("mime_type") or "application/octet-stream")
+    return FileResponse(path, filename=project_download_filename(str(row["proyecto_id"]), path.suffix, row.get("proposito") or "documento"), media_type=row.get("mime_type") or "application/octet-stream")
 
 
 @router.get("/certificados/{certificate_id}/descargar")
@@ -3065,10 +3075,10 @@ def download_certificate(certificate_id: str, user: AuthUser = Depends(get_curre
     if row is None:
         raise HTTPException(status_code=404, detail="Certificado no encontrado.")
     _assert_access(str(row["proyecto_id"]), user)
-    if not _is_admin(user) and str(row["persona_id"]) != user.persona_id:
+    if str(row["persona_id"]) != str(user.persona_id):
         raise HTTPException(status_code=403, detail="Solo puedes descargar tu certificado.")
     path = _resolve_database_path(row["archivo_url"])
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="El archivo físico no existe.")
-    filename = certificate_download_filename(row.get("nombre_completo"), row.get("titulo"))
+    if not path.is_file() or path.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=404, detail="El archivo del certificado no está disponible.")
+    filename = project_download_filename(str(row["proyecto_id"]), ".pdf", "certificado")
     return FileResponse(path, filename=filename, media_type="application/pdf")

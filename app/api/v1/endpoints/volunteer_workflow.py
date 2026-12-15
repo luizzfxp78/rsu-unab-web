@@ -26,7 +26,7 @@ from app.db.volunteer_schema import ensure_annual_volunteer_call
 from app.schemas.auth import AuthUser
 from app.schemas.project_lifecycle import EncodedFileIn
 from app.services.certificate_pdf import generate_certificate_pdfs_batch
-from app.services.download_filenames import certificate_download_filename
+from app.services.download_filenames import certificate_download_filename, project_download_filename
 from app.services.notification_service import notify_admins, notify_project_responsibles, notify_users, project_user_ids
 from app.services.volunteer_documents import (
     generate_annex1_pdf,
@@ -778,8 +778,8 @@ def _payload(project_id: str, user: AuthUser) -> dict[str, Any]:
         """SELECT c.certificado_id,c.persona_id,c.horas_certificadas,c.fecha_emision,c.archivo_url,
                   CONCAT(p.nombres,' ',p.apellidos) AS participante
            FROM certificado c INNER JOIN persona p ON p.persona_id=c.persona_id
-           WHERE c.proyecto_id=%s ORDER BY p.apellidos,p.nombres""",
-        (project_id,),
+           WHERE c.proyecto_id=%s AND c.persona_id=%s ORDER BY p.apellidos,p.nombres""",
+        (project_id, user.persona_id),
     )
     a1, a11, a13 = (_current_submission(project_id, n) for n in (1, 11, 13))
     can_initial = bool(_assignment(project_id, 12, user))
@@ -1562,7 +1562,9 @@ async def certify(project_id: str, data: VolunteerCertificateIn, admin: AuthUser
         raise HTTPException(status_code=400, detail="El voluntariado no está habilitado para certificación.")
     people = [_responsible(project_id)] + _members(project_id)
     emitted = data.fecha_emision or date.today()
-    director = _authority("director_rsu") or _authority("administrador_rsu") or {}
+    director = _authority("director_rsu")
+    from app.services.participant_signatures import institutional_signature_path
+    signature = institutional_signature_path(director)
     output_dir = _root() / project_id / "certificados"
     prepared: list[dict[str, Any]] = []
     batch: list[tuple[Path, dict[str, Any]]] = []
@@ -1580,8 +1582,8 @@ async def certify(project_id: str, data: VolunteerCertificateIn, admin: AuthUser
             "codigo_verificacion": f"VOL-{uuid4().hex[:12].upper()}",
             "director_nombre": director.get("nombre_completo"),
             "director_cargo": director.get("cargo"),
-            "firma_director": director.get("firma_url"),
-            "firma_director_path": director.get("firma_url"),
+            "firma_director": str(signature),
+            "firma_director_path": str(signature),
             "identificacion": f"DNI: {person.get('dni') or ''}",
             "nombre_director": director.get("nombre_completo"),
         }
@@ -1682,7 +1684,7 @@ def _pdf_path(project_id: str, annex: int) -> Path:
 async def download_annex(project_id: str, annex_number: int, user: AuthUser = Depends(get_current_user)):
     _assert_access(project_id, user)
     path = await run_in_threadpool(_pdf_path, project_id, int(annex_number))
-    return FileResponse(path, media_type="application/pdf", filename=path.name)
+    return FileResponse(path, media_type="application/pdf", filename=project_download_filename(project_id, ".pdf", f"anexo-{annex_number}"))
 
 
 @router.get("/{project_id}/memorandums/{kind}")
@@ -1696,7 +1698,7 @@ def download_memorandum(project_id: str, kind: str, user: AuthUser = Depends(get
     if not row or not restore(row["archivo_pdf_url"]).exists():
         raise HTTPException(status_code=404, detail="El memorándum no está disponible.")
     path = restore(row["archivo_pdf_url"])
-    return FileResponse(path, media_type="application/pdf", filename=path.name)
+    return FileResponse(path, media_type="application/pdf", filename=project_download_filename(project_id, ".pdf", f"memorandum-{normalized}"))
 
 
 @router.get("/certificados/{certificate_id}/descargar")
@@ -1712,13 +1714,10 @@ def download_certificate(certificate_id: str, user: AuthUser = Depends(get_curre
     if not row:
         raise HTTPException(status_code=404, detail="El certificado no existe.")
     _assert_access(str(row["proyecto_id"]), user)
-    role = str(user.rol_sistema or "").lower()
-    if role not in {"administrador_rsu", "director_rsu", "vicepresidente_academico"} and str(row["persona_id"]) != str(user.persona_id):
-        responsible = _responsible(str(row["proyecto_id"]))
-        if str(responsible["persona_id"]) != str(user.persona_id):
-            raise HTTPException(status_code=403, detail="No puedes descargar el certificado de otra persona.")
+    if str(row["persona_id"]) != str(user.persona_id):
+        raise HTTPException(status_code=403, detail="No puedes descargar el certificado de otra persona.")
     path = restore(row["archivo_url"])
-    if not path.exists():
+    if not path.is_file() or path.suffix.lower() != ".pdf":
         raise HTTPException(status_code=404, detail="El archivo del certificado no está disponible.")
-    filename = certificate_download_filename(row.get("nombre_completo"), row.get("titulo"))
+    filename = project_download_filename(str(row["proyecto_id"]), ".pdf", "certificado")
     return FileResponse(path, media_type="application/pdf", filename=filename)

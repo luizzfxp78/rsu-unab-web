@@ -87,14 +87,17 @@ async def subir_documento(
 
 
 @router.get("/{documento_id}/descargar")
-def descargar_documento(documento_id: str, _: AuthUser = Depends(get_current_user)):
-    row = fetch_one("SELECT archivo_url, nombre_archivo FROM documento WHERE documento_id = %s", (documento_id,))
+def descargar_documento(documento_id: str, user: AuthUser = Depends(get_current_user)):
+    from app.services.download_filenames import project_download_filename
+    from app.api.v1.endpoints.project_lifecycle import _assert_access
+    row = fetch_one("SELECT d.archivo_url, d.nombre_archivo, ep.proyecto_id FROM documento d JOIN etapa_proyecto ep ON ep.etapa_proyecto_id=d.etapa_proyecto_id WHERE d.documento_id = %s", (documento_id,))
     if row is None:
         raise HTTPException(status_code=404, detail="Documento no encontrado.")
+    _assert_access(str(row["proyecto_id"]), user)
     path = restore(row["archivo_url"])
     if not path.exists():
         raise HTTPException(status_code=404, detail="El archivo físico no existe en el servidor.")
-    return FileResponse(path, filename=row.get("nombre_archivo") or path.name)
+    return FileResponse(path, filename=project_download_filename(str(row["proyecto_id"]), path.suffix, Path(row.get("nombre_archivo") or path.name).stem))
 
 
 @router.patch("/{documento_id}/estado")

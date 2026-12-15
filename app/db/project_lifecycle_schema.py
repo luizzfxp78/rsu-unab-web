@@ -37,6 +37,13 @@ CERTIFICATE_STATES = [
 
 def ensure_project_lifecycle_schema() -> None:
     """Extiende de manera compatible el modelo original con el ciclo completo RSU."""
+    execute("""CREATE TABLE IF NOT EXISTS rsu_person_signature (
+        persona_id CHAR(36) NOT NULL PRIMARY KEY,
+        archivo_url VARCHAR(500) NOT NULL,
+        actualizado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        compartir_registradores TINYINT(1) NOT NULL DEFAULT 0,
+        CONSTRAINT fk_rsu_person_signature_person FOREIGN KEY (persona_id) REFERENCES persona(persona_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""")
     for name, description in PROJECT_STATES:
         execute(
             """

@@ -29,7 +29,7 @@ from app.db.mysql import execute, fetch_all, fetch_one, get_connection
 from app.schemas.auth import AuthUser
 from app.schemas.project_lifecycle import EncodedFileIn
 from app.services.certificate_pdf import generate_certificate_pdfs_batch
-from app.services.download_filenames import certificate_download_filename
+from app.services.download_filenames import certificate_download_filename, project_download_filename
 from app.services.memorandum_service import generate_certificate_memorandum, generate_memorandum
 from app.services.notification_service import notify_admins, notify_project_responsibles, notify_users, project_user_ids
 from app.services.specific_activity_documents import generate_activity_pdf
@@ -703,8 +703,8 @@ def _activity_payload(project_id: str, user: AuthUser | None = None) -> dict[str
         """SELECT c.certificado_id,c.persona_id,c.horas_certificadas,c.fecha_emision,c.archivo_url,
                   CONCAT(p.nombres,' ',p.apellidos) AS participante
            FROM certificado c INNER JOIN persona p ON p.persona_id=c.persona_id
-           WHERE c.proyecto_id=%s ORDER BY p.apellidos,p.nombres""",
-        (project_id,),
+           WHERE c.proyecto_id=%s AND c.persona_id=%s ORDER BY p.apellidos,p.nombres""",
+        (project_id, user.persona_id if user else None),
     )
     if user:
         pending_initial = _assignment_for_user(project_id, 9, user)
@@ -1483,9 +1483,8 @@ async def certify(project_id: str, data: ActivityCertificateIn, admin: AuthUser 
         raise HTTPException(status_code=400, detail="La actividad aún no está lista para certificación.")
     roles = _validate_authorities(project_id)
     director = roles["director_rsu"]
-    signature = restore(director.get("firma_url"))
-    if not signature.exists():
-        raise HTTPException(status_code=400, detail="La Dirección de RSU debe tener una firma institucional registrada.")
+    from app.services.participant_signatures import institutional_signature_path
+    signature = institutional_signature_path(director)
     emitted = data.fecha_emision or date.today()
     hours = 16
     base = _settings_root() / project_id / "certificados"
@@ -1571,7 +1570,7 @@ def download_annex(project_id: str, annex: int, user: AuthUser = Depends(get_cur
     if not output.exists() or output.stat().st_size <= 0:
         generate_activity_pdf(annex, output, _annex_pdf_data(project_id, annex))
     title = _slug(_activity_payload(project_id)["titulo"])
-    return FileResponse(str(output), media_type="application/pdf", filename=f"{title}-anexo-{annex}.pdf")
+    return FileResponse(str(output), media_type="application/pdf", filename=project_download_filename(project_id, ".pdf", f"anexo-{annex}"))
 
 
 @router.get("/{project_id}/memorandums/{kind}")
@@ -1585,7 +1584,7 @@ def download_memorandum(project_id: str, kind: Literal["aprobacion", "final"], u
         raise HTTPException(status_code=404, detail="No se encontró el archivo del memorándum.")
     title = _slug(_activity_payload(project_id)["titulo"])
     suffix = "memorandum_aprobacion" if kind == "aprobacion" else "memorandum_final"
-    return FileResponse(str(path), filename=f"{title}-{suffix}{path.suffix}")
+    return FileResponse(str(path), filename=project_download_filename(project_id, path.suffix, suffix))
 
 
 @router.get("/{project_id}/documentacion")
@@ -1593,8 +1592,8 @@ def complete_documentation(project_id: str, user: AuthUser = Depends(get_current
     activity = _assert_access(project_id, user)
     folder = _settings_root() / project_id / "expediente"
     folder.mkdir(parents=True, exist_ok=True)
-    title = _slug(activity["titulo"])
-    archive = folder / f"{title}-documentacion.zip"
+    title = Path(project_download_filename(project_id, ".zip")).stem
+    archive = folder / f"{title}-documentacion-{user.persona_id}-{uuid4().hex}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
         for annex in (1, 8, 9, 10):
             try:
@@ -1618,16 +1617,16 @@ def complete_documentation(project_id: str, user: AuthUser = Depends(get_current
             path = restore(memo.get("archivo_pdf_url"))
             if path.exists():
                 zf.write(path, f"{title}-memorandum_{memo['tipo']}.pdf")
-        for cert in fetch_all("SELECT c.archivo_url,CONCAT_WS(' ',p.nombres,p.apellidos) AS participante FROM certificado c INNER JOIN persona p ON p.persona_id=c.persona_id WHERE c.proyecto_id=%s", (project_id,)):
+        for cert in fetch_all("SELECT c.archivo_url,CONCAT_WS(' ',p.nombres,p.apellidos) AS participante FROM certificado c INNER JOIN persona p ON p.persona_id=c.persona_id WHERE c.proyecto_id=%s AND c.persona_id=%s", (project_id, user.persona_id)):
             path = restore(cert.get("archivo_url"))
             if path.exists():
                 zf.write(
                     path,
-                    f"certificados/{certificate_download_filename(cert.get('participante'), activity.get('titulo'))}",
+                    f"certificados/{title}-certificado.pdf",
                 )
         zf.writestr("LEEME.txt", f"Expediente de la actividad específica: {activity['titulo']}\nEstado: {activity['estado_flujo']}\n")
-    persist(archive)
-    return FileResponse(str(archive), media_type="application/zip", filename=archive.name)
+    from starlette.background import BackgroundTask
+    return FileResponse(str(archive), media_type="application/zip", filename=project_download_filename(project_id, ".zip", "expediente"), background=BackgroundTask(archive.unlink, missing_ok=True))
 
 
 @router.get("/certificados/{certificate_id}/descargar")
@@ -1642,13 +1641,13 @@ def download_certificate(certificate_id: str, user: AuthUser = Depends(get_curre
     )
     if not row:
         raise HTTPException(status_code=404, detail="Certificado no encontrado.")
-    if not _can_access(str(row["proyecto_id"]), user):
+    if str(row["persona_id"]) != str(user.persona_id) or not _can_access(str(row["proyecto_id"]), user):
         raise HTTPException(status_code=403, detail="No tienes acceso a este certificado.")
     path = restore(row.get("archivo_url"))
-    if not path.exists():
+    if not path.is_file() or path.suffix.lower() != ".pdf":
         raise HTTPException(status_code=404, detail="No se encontró el archivo del certificado.")
     return FileResponse(
         str(path),
-        filename=certificate_download_filename(row.get("nombre_completo"), row.get("titulo")),
+        filename=project_download_filename(str(row["proyecto_id"]), ".pdf", "certificado"),
         media_type="application/pdf",
     )

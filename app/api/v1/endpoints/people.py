@@ -806,3 +806,28 @@ def eliminar_persona_permanentemente(persona_id: str, current_user: AuthUser = D
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=_friendly_db_error(exc)) from exc
+
+
+from pydantic import BaseModel
+from app.schemas.project_lifecycle import EncodedFileIn
+
+class OwnSignatureIn(BaseModel):
+    firma: EncodedFileIn
+    compartir_registradores: bool = False
+
+@router.put('/mi-firma/actualizar')
+def actualizar_mi_firma(data: OwnSignatureIn, user: AuthUser = Depends(get_current_user)):
+    from app.services.participant_signatures import update_own_signature
+    return update_own_signature(data.firma, user, data.compartir_registradores)
+
+@router.get('/firma-institucional/estado')
+def estado_firma_institucional(user: AuthUser = Depends(require_admin)):
+    from app.api.v1.endpoints.project_lifecycle import _authority_by_role
+    from app.services.participant_signatures import institutional_signature_path
+    director = _authority_by_role('director_rsu')
+    try:
+        institutional_signature_path(director)
+        disponible = True
+    except HTTPException:
+        disponible = False
+    return {'disponible': disponible, 'nombre': (director or {}).get('nombre_completo')}
