@@ -855,7 +855,14 @@ def _store_file(project_id: str, annex_number: int | None, purpose: str, item: E
         if existing is None or str(existing.get("proyecto_id") or "") != project_id:
             raise HTTPException(status_code=400, detail="La firma guardada no pertenece a este proyecto.")
         return str(existing["workflow_file_id"])
-    content, extension = _validate_encoded_file(item)
+    is_signature = purpose.lower().startswith("firma")
+    if is_signature:
+        from app.services.signature_images import signature_payload, png_name
+        content, extension = signature_payload(item), ".png"
+        filename, mime_type = png_name(item.filename), "image/png"
+    else:
+        content, extension = _validate_encoded_file(item)
+        filename, mime_type = item.filename, item.mime_type
     file_id = str(uuid4())
     base = get_settings().upload_dir.resolve().parent / "private_rsu_workflow" / project_id / (f"anexo_{annex_number}" if annex_number else purpose)
     base.mkdir(parents=True, exist_ok=True)
@@ -880,8 +887,8 @@ def _store_file(project_id: str, annex_number: int | None, purpose: str, item: E
                     item.label,
                     item.person_id or (uploader if "firma" in purpose.lower() else None),
                     str(output),
-                    item.filename,
-                    item.mime_type,
+                    filename,
+                    mime_type,
                     uploader,
                 ),
             )
@@ -1233,19 +1240,9 @@ def _validate_initial_signatures(user: AuthUser, data: Annex12In) -> None:
     ids = [f.person_id for f in data.firmas]
     if len(ids) != len(expected) or set(ids) != expected:
         raise HTTPException(400, "Adjunta una firma individual para cada integrante, incluido el responsable.")
-    from io import BytesIO
-    from PIL import Image
+    from app.services.signature_images import signature_payload
     for item in data.firmas:
-        content, ext = _validate_encoded_file(item)
-        if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
-            raise HTTPException(400, "Las firmas deben ser imágenes PNG, JPG o WEBP.")
-        try:
-            with Image.open(BytesIO(content)) as img:
-                if img.format not in {"PNG", "JPEG", "WEBP"}:
-                    raise ValueError("Formato no admitido")
-                img.verify()
-        except Exception as exc:
-            raise HTTPException(400, "Una de las firmas no es una imagen válida.") from exc
+        signature_payload(item)
 
 
 def _validate_teacher_limit(cur, user: AuthUser, members: list[Any], period_id: str, exclude_project: str = "") -> None:

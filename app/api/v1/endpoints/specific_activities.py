@@ -243,16 +243,8 @@ def _authority(role_code: str, faculty: str | None = None) -> dict[str, Any] | N
 def _validate_activity_file(item: EncodedFileIn) -> tuple[bytes, str]:
     if item.workflow_file_id:
         return b"", ""
-    try:
-        content = base64.b64decode(str(item.data_base64 or ""), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"La firma {item.label} no tiene un formato válido.") from exc
-    if not content or len(content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail=f"La firma {item.label} está vacía o supera 10 MB.")
-    extension = Path(item.filename).suffix.lower()
-    if extension not in {".png", ".jpg", ".jpeg", ".webp"}:
-        raise HTTPException(status_code=400, detail="Las firmas deben ser imágenes PNG, JPG, JPEG o WEBP.")
-    return content, extension
+    from app.services.signature_images import signature_payload
+    return signature_payload(item), ".png"
 
 
 def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn], uploader: str) -> list[Path]:
@@ -269,8 +261,7 @@ def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn],
                 raise HTTPException(status_code=400, detail="La firma guardada no pertenece a esta actividad.")
             continue
         content, extension = _validate_activity_file(item)
-        from app.services.participant_signatures import validated_image
-        validated_image(content)
+        from app.services.signature_images import png_name
         file_id = str(uuid4())
         output = base / f"{file_id}{extension}"
         output.write_bytes(content)
@@ -292,8 +283,8 @@ def _store_activity_signatures(cur, project_id: str, files: list[EncodedFileIn],
                VALUES (%s,%s,8,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 file_id, project_id, purpose, item.label, item.person_id or uploader,
-                str(output), item.filename,
-                item.mime_type or mimetypes.guess_type(item.filename)[0] or "application/octet-stream",
+                str(output), png_name(item.filename),
+                "image/png",
                 uploader,
             ),
         )

@@ -2,9 +2,6 @@ from __future__ import annotations
 
 from app.services.object_storage import persist, restore
 
-import base64
-from io import BytesIO
-from PIL import Image
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -450,33 +447,11 @@ def _validate_assignment(
 def _save_signature(persona_id: str, encoded: str | None, filename: str | None) -> str | None:
     if not encoded:
         return None
-    raw = encoded.split(",", 1)[-1]
-    max_bytes = 8 * 1024 * 1024
-    if len(raw) > ((max_bytes + 2) // 3) * 4:
-        raise ValueError("La firma no puede superar 8 MB.")
-    try:
-        content = base64.b64decode(raw, validate=True)
-    except Exception as exc:
-        raise ValueError("La firma institucional no tiene un formato válido.") from exc
-    if not content or len(content) > max_bytes:
-        raise ValueError("La firma está vacía o supera 8 MB.")
-    suffix = Path(filename or "firma.png").suffix.lower()
-    formats = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
-    if suffix not in formats:
-        raise ValueError("La firma debe estar en formato PNG, JPG, JPEG o WEBP.")
-    try:
-        with Image.open(BytesIO(content)) as image:
-            if image.format != formats[suffix] or image.width * image.height > 16_000_000:
-                raise ValueError("El formato o tamaño de la imagen de firma no es válido.")
-            image.verify()
-        with Image.open(BytesIO(content)) as image:
-            image.load()
-    except Exception as exc:
-        raise ValueError("La imagen de firma no es válida o excede el tamaño permitido.") from exc
-    # Cada reemplazo conserva la imagen anterior hasta confirmar el perfil.
+    from app.services.signature_images import decode_signature, optimize_signature
+    content = optimize_signature(decode_signature(encoded), filename or 'firma.png')
     directory = Path(get_settings().upload_dir) / "authority_signatures"
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{uuid4().hex}{suffix}"
+    path = directory / f"{uuid4().hex}.png"
     path.write_bytes(content)
     persist(path)
     return str(path)

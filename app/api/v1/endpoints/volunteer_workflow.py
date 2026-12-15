@@ -577,16 +577,22 @@ def _insert_submission(cur, project_id: str, annex: int, person_id: str, content
 
 
 def _save_encoded_file(project_id: str, item: EncodedFileIn, person_id: str, purpose: str, folder: str) -> str:
-    try:
-        content = base64.b64decode(str(item.data_base64 or ""), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"El archivo {item.label or item.filename} no es válido.") from exc
-    if not content or len(content) > 12 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="El archivo está vacío o supera 12 MB.")
-    extension = Path(item.filename).suffix.lower()
-    allowed = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
-    if extension not in allowed:
-        raise HTTPException(status_code=400, detail="Solo se permiten imágenes o PDF.")
+    if purpose.startswith("firma"):
+        from app.services.signature_images import signature_payload, png_name
+        content, extension = signature_payload(item), ".png"
+        filename, mime = png_name(item.filename), "image/png"
+    else:
+        try:
+            content = base64.b64decode(str(item.data_base64 or ""), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"El archivo {item.label or item.filename} no es válido.") from exc
+        if not content or len(content) > 12 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="El archivo está vacío o supera 12 MB.")
+        extension = Path(item.filename).suffix.lower()
+        allowed = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
+        if extension not in allowed:
+            raise HTTPException(status_code=400, detail="Solo se permiten imágenes o PDF.")
+        filename, mime = item.filename, item.mime_type or mimetypes.guess_type(item.filename)[0]
     path = _root() / project_id / folder / f"{uuid4().hex}{extension}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
@@ -596,13 +602,13 @@ def _save_encoded_file(project_id: str, item: EncodedFileIn, person_id: str, pur
            (workflow_file_id,proyecto_id,anexo_numero,proposito,etiqueta,persona_firmante_id,
             archivo_url,nombre_archivo,mime_type,subido_por)
            VALUES (UUID(),%s,NULL,%s,%s,%s,%s,%s,%s,%s)""",
-        (project_id, purpose, item.label or purpose, person_id, str(path), item.filename, item.mime_type or mimetypes.guess_type(item.filename)[0], person_id),
+        (project_id, purpose, item.label or purpose, person_id, str(path), filename, mime, person_id),
     )
     return str(path)
 
 
 def _store_plan_signatures(cur, project_id, data, uploader):
-    from app.services.participant_signatures import validated_image
+    from app.services.signature_images import signature_payload, png_name
     # New UI submits signatures; existing API clients may still complete Annex 12 later.
     entries = [(m.persona_id, m.firma, 'firma_colaborador_voluntariado') for m in data.colaboradores]
     entries.append((uploader, data.firma_responsable, 'firma_responsable'))
@@ -611,12 +617,8 @@ def _store_plan_signatures(cur, project_id, data, uploader):
             continue
         if item.person_id and item.person_id != person_id:
             raise HTTPException(400, 'La firma no corresponde al integrante seleccionado.')
-        try:
-            content = base64.b64decode(str(item.data_base64 or ''), validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise HTTPException(400, 'La firma no es válida.') from exc
-        ext, mime = validated_image(content)
-        path = _root() / project_id / 'firmas' / (uuid4().hex + '.' + ext)
+        content = signature_payload(item)
+        path = _root() / project_id / 'firmas' / (uuid4().hex + '.png')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
         persist(path)
@@ -624,7 +626,7 @@ def _store_plan_signatures(cur, project_id, data, uploader):
             (workflow_file_id,proyecto_id,anexo_numero,proposito,etiqueta,persona_firmante_id,
              archivo_url,nombre_archivo,mime_type,subido_por)
             VALUES (UUID(),%s,NULL,%s,%s,%s,%s,%s,%s,%s)""",
-            (project_id,purpose,item.label,person_id,str(path),item.filename,mime,uploader))
+            (project_id,purpose,item.label,person_id,str(path),png_name(item.filename),"image/png",uploader))
 
 
 def _store_responsible_signature(project_id: str, item: EncodedFileIn | None, person_id: str) -> str | None:

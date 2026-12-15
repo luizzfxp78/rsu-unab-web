@@ -220,7 +220,7 @@ def _fill_plan_table(document: Document, activity: dict[str, Any], *, final: boo
             break
         _allow_growth(table.rows[row_index])
         target = table.rows[row_index].cells[-1]
-        _set_cell(target, content.get(key), size=8.1)
+        _set_cell(target, content.get(key, "No aplica — actividad sin financiamiento." if key == "financiamiento" else ""), size=8.1)
         if final and key == "evidencias":
             for evidence in activity.get("evidencias") or []:
                 path = restore(evidence.get("archivo_url") or evidence.get("path"))
@@ -287,11 +287,15 @@ def _fill_annex_9(document: Document, activity: dict[str, Any]) -> None:
     ]
     total_yes = 0
     for key, (table, row, yes_col, no_col) in zip(ordered, positions):
+        if key == "financiamiento" and key not in answer_by_key:
+            _set_cell(table.cell(row, yes_col), "N/A", size=8, center=True)
+            _set_cell(table.cell(row, no_col), "", size=8, center=True)
+            continue
         yes = bool(answer_by_key.get(key))
         total_yes += int(yes)
         _set_cell(table.cell(row, yes_col), "X" if yes else "", size=10, bold=True, center=True)
         _set_cell(table.cell(row, no_col), "" if yes else "X", size=10, bold=True, center=True)
-    total_no = len(ordered) - total_yes
+    total_no = len(ordered) - int("financiamiento" not in answer_by_key) - total_yes
     _set_cell(t1.cell(6, 1), total_yes, size=9, bold=True, center=True)
     _set_cell(t1.cell(6, 2), total_no, size=9, bold=True, center=True)
     result = "APROBADO" if total_no == 0 else "OBSERVADO"

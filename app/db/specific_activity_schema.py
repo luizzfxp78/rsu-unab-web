@@ -176,7 +176,7 @@ def ensure_specific_activity_schema() -> None:
                 (type_id, name, annex, stage, required, description),
             )
 
-    ensure_annual_specific_activity_call(date.today().year)
+    # Las convocatorias de actividades específicas se abren explícitamente por RSU.
 
 
 def ensure_annual_specific_activity_call(year: int) -> str:

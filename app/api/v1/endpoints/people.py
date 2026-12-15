@@ -419,19 +419,11 @@ def _clean(value: Any) -> str | None:
 def _save_authority_signature(persona_id: str, encoded: str | None, filename: str | None) -> str | None:
     if not encoded:
         return None
-    raw = encoded.split(",", 1)[-1]
-    try:
-        content = base64.b64decode(raw, validate=True)
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError("La firma institucional no tiene un formato válido.") from exc
-    if not content:
-        raise ValueError("La firma institucional está vacía.")
-    suffix = Path(filename or "firma.png").suffix.lower()
-    if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
-        raise ValueError("La firma debe estar en formato PNG, JPG, JPEG o WEBP.")
+    from app.services.signature_images import decode_signature, optimize_signature
+    content = optimize_signature(decode_signature(encoded), filename or 'firma.png')
     directory = Path(get_settings().upload_dir) / "authority_signatures"
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{persona_id}{suffix}"
+    path = directory / f"{persona_id}_{uuid4().hex}.png"
     path.write_bytes(content)
     persist(path)
     return str(path)

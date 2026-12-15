@@ -2,7 +2,7 @@ from __future__ import annotations
 from app.services.worker import worker_endpoint
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -431,6 +431,11 @@ def active_calls(tipo: str | None = None, _: AuthUser = Depends(get_current_user
     )
 
 
+def _call_financing(data):
+    modality = fetch_one("SELECT nombre FROM tipo_proyecto WHERE tipo_proyecto_id=%s", (data.tipo_proyecto_id,)) or {}
+    return None if 'actividades espec' in str(modality.get('nombre','')).lower() else data.monto_maximo_financiamiento
+
+
 @router.post("/convocatorias")
 @worker_endpoint
 async def create_call(data: ConvocatoriaIn, admin: AuthUser = Depends(require_admin)):
@@ -452,7 +457,7 @@ async def create_call(data: ConvocatoriaIn, admin: AuthUser = Depends(require_ad
                     data.periodo_academico_id,
                     data.fecha_inicio,
                     data.fecha_limite_presentacion,
-                    data.monto_maximo_financiamiento,
+                    _call_financing(data),
                     data.bases_url,
                     closed_state,
                 ),
@@ -512,7 +517,7 @@ def update_call(call_id: str, data: ConvocatoriaIn, _: AuthUser = Depends(requir
                     data.periodo_academico_id,
                     data.fecha_inicio,
                     data.fecha_limite_presentacion,
-                    data.monto_maximo_financiamiento,
+                    _call_financing(data),
                     data.bases_url,
                     call_id,
                 ),
@@ -549,6 +554,12 @@ async def activate_call(call_id: str, admin: AuthUser = Depends(require_admin)):
     # (10 días laborables). El cierre real se calcula al momento de activarla.
     start_date = date.today()
     deadline_date = _add_business_days(start_date, 10)
+    activity_call = "actividades espec" in str(row.get("tipo_proyecto", "")).lower()
+    if activity_call:
+        from zoneinfo import ZoneInfo
+        start_date, deadline_date = row["fecha_inicio"], row["fecha_limite_presentacion"]
+        if deadline_date < datetime.now(ZoneInfo("America/Lima")).date():
+            raise HTTPException(400, "La convocatoria está vencida. Actualiza sus fechas antes de activarla.")
     open_state = _state_id("convocatoria", "abierta")
     with get_connection() as conn:
         cur = conn.cursor()
@@ -587,7 +598,7 @@ async def activate_call(call_id: str, admin: AuthUser = Depends(require_admin)):
         event_key=f"convocatoria:{call_id}:activada:{start_date.isoformat()}",
         generated_by=admin.nombre_completo,
     )
-    return {"ok": True, "message": f"Convocatoria activada por dos semanas hábiles, hasta {deadline_date}."}
+    return {"ok": True, "message": f"Convocatoria habilitada hasta {deadline_date}." if activity_call else f"Convocatoria activada por dos semanas hábiles, hasta {deadline_date}."}
 
 
 @router.post("/convocatorias/{call_id}/cerrar")
