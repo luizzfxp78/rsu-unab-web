@@ -206,6 +206,14 @@ def _fill_plan_table(document: Document, activity: dict[str, Any], *, final: boo
     _set_cell(table.cell(deadline_row + 3, 1), activity.get("horas_totales"), size=8.5)
 
     content = dict(activity.get("anexo_10" if final else "anexo_8") or {})
+    if not final and content.get("horario"):
+        schedule_text = "16 horas\nHorario programado (Perú):\n" + "\n".join(
+            f"{_date_text(slot.get('fecha'))}: {slot.get('hora_inicio')}–{slot.get('hora_fin')}"
+            for slot in content["horario"]
+        )
+        _allow_growth(table.rows[deadline_row + 3])
+        _set_cell(table.cell(deadline_row + 3, 1), schedule_text, size=8.0)
+
     _set_cell(table.cell(location_title + 1, 0), content.get("lugar_entorno") or activity.get("lugar_ejecucion"), size=8.3)
     keys = (
         ["resumen", "problematica", "objetivo", "metodologia", "impacto_social", "evidencias", "financiamiento"]

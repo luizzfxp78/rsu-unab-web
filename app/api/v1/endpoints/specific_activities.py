@@ -75,6 +75,32 @@ class ActivityMemberIn(BaseModel):
     rol: Literal["corresponsable", "colaborador", "docente_asesor"]
 
 
+class ActivitySessionIn(BaseModel):
+    fecha: date
+    hora_inicio: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    hora_fin: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_schedule(sessions, start, end):
+    intervals = []
+    for slot in sessions:
+        if not start <= slot.fecha <= end:
+            raise ValueError("Horario: cada sesión debe estar dentro de las fechas del plan.")
+        def minutes(value):
+            h, m = map(int, value.split(':'))
+            return h * 60 + m
+        a, b = minutes(slot.hora_inicio), minutes(slot.hora_fin)
+        if b <= a:
+            raise ValueError("Horario: la hora de término debe ser posterior a la de inicio, el mismo día.")
+        intervals.append((slot.fecha, a, b))
+    intervals.sort()
+    for prev, cur in zip(intervals, intervals[1:]):
+        if prev[0] == cur[0] and cur[1] < prev[2]:
+            raise ValueError("Horario: existen sesiones superpuestas.")
+    if sum(b-a for _, a, b in intervals) != 960:
+        raise ValueError("Horario: las sesiones deben sumar exactamente 16 horas (960 minutos).")
+
+
 class ActivityCreateIn(BaseModel):
     convocatoria_id: str | None = None
     titulo: str = Field(min_length=3, max_length=255)
@@ -82,6 +108,7 @@ class ActivityCreateIn(BaseModel):
     fecha_inicio: date
     fecha_fin: date
     horas_totales: Literal[16] = 16
+    horario: list[ActivitySessionIn] = Field(min_length=1, max_length=64)
     domicilio: str | None = None
     condicion: str | None = None
     lugar_entorno: str = Field(min_length=3)
@@ -98,6 +125,8 @@ class ActivityCreateIn(BaseModel):
     def validate_dates(self):
         if self.fecha_fin < self.fecha_inicio:
             raise ValueError("La fecha de término no puede ser anterior a la fecha de inicio.")
+        _validate_schedule(self.horario, self.fecha_inicio, self.fecha_fin)
+        self.horario.sort(key=lambda x: (x.fecha, x.hora_inicio))
         return self
 
 
@@ -118,6 +147,17 @@ class ActivityEvaluationIn(BaseModel):
 
 class ActivityStartIn(BaseModel):
     fecha_inicio_real: date | None = None
+
+
+class ActivityAdvanceIn(BaseModel):
+    motivo: str = Field(min_length=10, max_length=350)
+
+    @model_validator(mode="after")
+    def validate_reason(self):
+        self.motivo = self.motivo.strip()
+        if len(self.motivo) < 10:
+            raise ValueError("Indique un motivo de al menos 10 caracteres.")
+        return self
 
 
 class ActivityClosureIn(BaseModel):
@@ -411,6 +451,13 @@ def _add_business_days(start: date, amount: int) -> date:
     return current
 
 
+def _history(cur, project_id, actor, previous_stage, stage, previous_state, state, comment):
+    cur.execute("""INSERT INTO rsu_workflow_history
+        (history_id,proyecto_id,etapa_anterior,etapa_nueva,estado_anterior,estado_nuevo,cambiado_por,comentario)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (str(uuid4()),project_id,previous_stage,stage,previous_state,state,actor,comment[:500]))
+
+
 def _current_submission(project_id: str, annex: int) -> dict[str, Any] | None:
     row = fetch_one(
         """SELECT * FROM rsu_annex_submission
@@ -630,6 +677,16 @@ def _activity_payload(project_id: str, user: AuthUser | None = None) -> dict[str
         except Exception:
             row["criterios"] = []
     activity["evaluaciones"] = evaluations
+    activity["submissions"] = fetch_all(
+        """SELECT s.anexo_numero,s.revision,s.estado,s.es_actual,s.fecha_presentacion,s.fecha_revision,
+                  CONCAT(p.nombres,' ',p.apellidos) AS presentado_por_nombre
+           FROM rsu_annex_submission s JOIN persona p ON p.persona_id=s.presentado_por
+           WHERE s.proyecto_id=%s AND s.anexo_numero IN (1,8,10)
+           ORDER BY s.fecha_presentacion,s.revision,s.anexo_numero""", (project_id,))
+    activity["historial"] = fetch_all(
+        """SELECT h.*,CONCAT(p.nombres,' ',p.apellidos) AS cambiado_por_nombre
+           FROM rsu_workflow_history h LEFT JOIN persona p ON p.persona_id=h.cambiado_por
+           WHERE h.proyecto_id=%s ORDER BY h.fecha_cambio DESC""", (project_id,))
     assignments = fetch_all(
         """SELECT a.*,CONCAT(p.nombres,' ',p.apellidos) AS revisor
            FROM rsu_project_review_assignment a LEFT JOIN persona p ON p.persona_id=a.revisor_persona_id
@@ -835,8 +892,9 @@ def current_annual_call(user: AuthUser = Depends(get_current_user)):
 def available_enrollments(user: AuthUser = Depends(get_current_user)):
     if _person_type(user.persona_id) != 'estudiante':
         return []
-    return fetch_all(
+    rows = fetch_all(
         """SELECT p.proyecto_id,p.titulo,p.tipo_liderazgo,p.fecha_inicio,p.fecha_fin,p.lugar_ejecucion,
+                  s.contenido_json AS plan_json,
                   CONCAT(pr.nombres,' ',pr.apellidos) AS responsable,
                   DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY) AS cierre_inscripcion,
                   TIMESTAMPDIFF(SECOND,NOW(),DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)) AS segundos_restantes,
@@ -847,10 +905,17 @@ def available_enrollments(user: AuthUser = Depends(get_current_user)):
            JOIN rol_proyecto rr ON rr.proyecto_id=p.proyecto_id AND rr.activo=1
            JOIN catalogo_rol rc ON rc.rol_id=rr.rol_id AND rc.nombre='responsable'
            JOIN persona pr ON pr.persona_id=rr.persona_id
+           LEFT JOIN rsu_annex_submission s ON s.proyecto_id=p.proyecto_id AND s.anexo_numero=8 AND s.es_actual=1
            WHERE w.estado_flujo='actividad_memorandum_emitido' AND w.fecha_aprobacion_inicial IS NOT NULL
              AND NOW() < DATE_ADD(w.fecha_aprobacion_inicial,INTERVAL 2 DAY)
              AND NOT EXISTS (SELECT 1 FROM rol_proyecto r WHERE r.proyecto_id=p.proyecto_id AND r.persona_id=%s AND r.activo=1)
            ORDER BY cierre_inscripcion,p.proyecto_id""", (user.persona_id,))
+    for row in rows:
+        try:
+            row['horario'] = json.loads(row.pop('plan_json') or '{}').get('horario', [])
+        except (ValueError, TypeError, AttributeError):
+            row['horario'] = []
+    return rows
 
 
 @router.post("/{project_id}/inscribirse")
@@ -885,6 +950,7 @@ async def enroll_activity(project_id: str, data: ActivityEnrollmentIn, user: Aut
             data.firma.person_id = user.persona_id
             data.firma.label = 'Firma del colaborador'
             _store_activity_signatures(cur, project_id, [data.firma], user.persona_id)
+            _history(cur,project_id,user.persona_id,'lista_ejecucion','lista_ejecucion','actividad_memorandum_emitido','actividad_memorandum_emitido','Inscripción de colaborador confirmada.')
             conn.commit()
         except HTTPException:
             conn.rollback(); raise
@@ -988,6 +1054,7 @@ async def create_activity(data: ActivityCreateIn, user: AuthUser = Depends(get_c
         "impacto_social": data.impacto_social,
         "medio_difusion": data.medio_difusion,
         "equipo_plan": [user.persona_id] + [m.persona_id for m in data.miembros],
+        "horario": [x.model_dump(mode="json") for x in data.horario],
     }
     with get_connection() as conn:
         cur = conn.cursor()
@@ -1094,6 +1161,7 @@ async def correct_plan(project_id: str, data: ActivityCreateIn, user: AuthUser =
     revision = int(activity.get("revision_inicial") or 1) + 1
     annex1 = {"domicilio": user.domicilio or data.domicilio or "", "condicion": user.condicion or data.condicion or leadership.title()}
     annex8 = {key: getattr(data, key) for key in ("lugar_entorno", "resumen", "problematica", "objetivo", "metodologia", "impacto_social", "medio_difusion")}
+    annex8["horario"] = [x.model_dump(mode="json") for x in data.horario]
     annex8["equipo_plan"] = [user.persona_id] + [m.persona_id for m in data.miembros]
     with get_connection() as conn:
         cur = conn.cursor()
@@ -1183,6 +1251,9 @@ async def _evaluate(project_id: str, annex: int, data: ActivityEvaluationIn, rev
                 (result, evaluation_id, reviewer.persona_id, assignment["assignment_id"]),
             )
             if result == "observado":
+                cur.execute("""UPDATE rsu_annex_submission SET estado='observado',fecha_revision=NOW()
+                    WHERE proyecto_id=%s AND revision=%s AND es_actual=1 AND anexo_numero IN (%s,%s)""",
+                    (project_id,revision,1 if annex==9 else 10,8 if annex==9 else 10))
                 flow_state = "actividad_observada" if annex == 9 else "actividad_cierre_observado"
                 stage = "subsanacion_inicial" if annex == 9 else "subsanacion_final"
                 cur.execute(
@@ -1224,6 +1295,9 @@ async def _evaluate(project_id: str, annex: int, data: ActivityEvaluationIn, rev
         with get_connection() as conn:
             cur = conn.cursor()
             try:
+                cur.execute("""UPDATE rsu_annex_submission SET estado='aprobado',fecha_revision=NOW()
+                    WHERE proyecto_id=%s AND revision=%s AND es_actual=1 AND anexo_numero IN (%s,%s)""",
+                    (project_id,revision,1 if annex==9 else 10,8 if annex==9 else 10))
                 if annex == 9:
                     cur.execute(
                         """UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_memorandum_emitido',etapa_actual='lista_ejecucion',
@@ -1277,6 +1351,7 @@ async def start_execution(project_id: str, data: ActivityStartIn, user: AuthUser
                 raise HTTPException(409, 'Espera el cierre del plazo de inscripción de 48 horas antes de iniciar la ejecución.')
             cur.execute("UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_en_ejecucion',etapa_actual='ejecucion',fecha_inicio_ejecucion=%s WHERE proyecto_id=%s", (start,project_id))
             cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (state_id,project_id))
+            _history(cur,project_id,user.persona_id,'lista_ejecucion','ejecucion','actividad_memorandum_emitido','actividad_en_ejecucion','Inicio de ejecución por el responsable tras el cierre de inscripciones.')
             conn.commit()
         except Exception:
             conn.rollback(); raise
@@ -1289,6 +1364,42 @@ async def start_execution(project_id: str, data: ActivityStartIn, user: AuthUser
         data={"proyecto_id": project_id, "pantalla": "actividad_ejecucion", "modalidad": "actividad_especifica"}, event_key=f"actividad:{project_id}:ejecucion:{start}", generated_by=user.nombre_completo,
     )
     return _activity_payload(project_id, user)
+
+
+@router.post("/{project_id}/adelantar-autorizacion")
+@worker_endpoint
+async def advance_authorization(project_id: str, data: ActivityAdvanceIn, user: AuthUser = Depends(get_current_user)):
+    if _user_role(user) != 'administrador_rsu':
+        raise HTTPException(403, 'Solo el Administrador RSU puede adelantar esta fase.')
+    activity = _assert_access(project_id, user)
+    state_id = _state_id('actividad_en_ejecucion')
+    with get_connection() as conn:
+        cur = conn.cursor(buffered=True)
+        try:
+            cur.execute("""SELECT estado_flujo,fecha_aprobacion_inicial FROM rsu_specific_activity_workflow
+                        WHERE proyecto_id=%s FOR UPDATE""", (project_id,))
+            row = cur.fetchone()
+            if not row or row[0] != 'actividad_memorandum_emitido' or not row[1]:
+                raise HTTPException(409, 'La actividad debe encontrarse en Autorización y contar con aprobación inicial.')
+            cur.execute("""SELECT memorandum_id FROM rsu_specific_activity_memorandum
+                        WHERE proyecto_id=%s AND tipo='aprobacion' AND archivo_pdf_url IS NOT NULL AND archivo_pdf_url<>''""", (project_id,))
+            if not cur.fetchone():
+                raise HTTPException(409, 'No se puede adelantar sin el memorándum de aprobación registrado.')
+            start = _today_lima()
+            cur.execute("""UPDATE rsu_specific_activity_workflow SET estado_flujo='actividad_en_ejecucion',
+                        etapa_actual='ejecucion',fecha_inicio_ejecucion=%s WHERE proyecto_id=%s""", (start,project_id))
+            cur.execute("UPDATE proyecto SET estado_id=%s WHERE proyecto_id=%s", (state_id,project_id))
+            _history(cur,project_id,user.persona_id,'lista_ejecucion','ejecucion','actividad_memorandum_emitido','actividad_en_ejecucion', 'Avance excepcional del administrador; inscripciones cerradas. Motivo: '+data.motivo)
+            conn.commit()
+        except Exception:
+            conn.rollback(); raise
+        finally:
+            cur.close()
+    await notify_project_responsibles(project_id, notification_type='actividad_ejecucion_iniciada',
+        title='Autorización adelantada por Administración RSU', message='Se cerraron las inscripciones y se habilitó la ejecución de «'+activity['titulo']+'». Motivo: '+data.motivo,
+        module='Actividades específicas',priority='alta',entity_type='actividad_especifica',entity_id=project_id,
+        data={'proyecto_id':project_id,'modalidad':'actividad_especifica'},event_key=f'actividad:{project_id}:avance_excepcional',generated_by=user.nombre_completo,important=True)
+    return _activity_payload(project_id,user)
 
 
 @router.post("/{project_id}/anexo-10")

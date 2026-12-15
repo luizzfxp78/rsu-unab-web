@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, model_validator, ValidationError
 from app.schemas.project_lifecycle import EncodedFileIn
 
 SOURCE = Path(__file__).resolve().parents[1] / 'app/api/v1/endpoints/specific_activities.py'
-NAMES = {'ActivityMemberIn','ActivityCreateIn','ActivityClosureIn','ActivityEnrollmentIn','ActivityCertificateIn','_validate_team','_lock_teachers','_today_lima','_active_call','available_enrollments','enroll_activity','start_execution'}
+NAMES = {'ActivitySessionIn','_validate_schedule','_history','ActivityMemberIn','ActivityCreateIn','ActivityClosureIn','ActivityEnrollmentIn','ActivityCertificateIn','_validate_team','_lock_teachers','_today_lima','_active_call','available_enrollments','enroll_activity','start_execution'}
 
 def sandbox():
     tree = ast.parse(SOURCE.read_text())
